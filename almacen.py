@@ -1,19 +1,38 @@
 """F2 - Persistencia concurrente en SQLite indexado + JSON con candado (Eddi Michael).
 
-Motor principal indexado SQLite (bitacora.db) con espejo JSON compatible
-(incidencias.json y alertas_telegram.json) y auditoria en memoria.
+Incluye:
+- Tablas indexadas de incidencias y alertas_telegram (modo WAL) + espejo atomico JSON.
+- Configuracion dinamica persistente de 3 niveles de umbrales (/umbrales).
+- Padron en vivo de nodos/clientes conectados en la LAN del router (/nodos).
 """
 
 from contextlib import closing
+from collections import deque
+from datetime import datetime
+import copy
 import json
 import os
 import sqlite3
 import threading
 import time
-from collections import deque
-from datetime import datetime
+
+import config
 
 ESTADOS_VALIDOS = ("abierta", "en_proceso", "resuelta")
+ROLES_NODO_VALIDOS = (
+    "servidor",
+    "admin_central",
+    "monitoreo",
+    "agente",
+    "soporte",
+    "admin",
+    "cajero",
+    "caja",
+    "cliente",
+    "web",
+)
+ESTADOS_ADMIN_NODO = ("activo", "mantenimiento")
+ACCIONES_NODO_VALIDAS = ("", "escanear_ahora", "mitigar")
 MAX_LOGS = 1000
 
 
@@ -50,6 +69,49 @@ def _validar_estado(estado):
     return estado
 
 
+def clasificar_nivel(valor, niveles):
+    """Devuelve 0 (normal), 1 (preventivo), 2 (prioritario) o 3 (emergencia critica)."""
+    if valor is None or not isinstance(niveles, dict):
+        return 0
+    try:
+        v = float(valor)
+    except (TypeError, ValueError):
+        return 0
+    if v >= float(niveles.get("nivel_3", 98.0)):
+        return 3
+    if v >= float(niveles.get("nivel_2", 80.0)):
+        return 2
+    if v >= float(niveles.get("nivel_1", 60.0)):
+        return 1
+    return 0
+
+
+def etiqueta_nivel(nivel_int):
+    return {
+        0: "normal",
+        1: "nivel_1",
+        2: "nivel_2",
+        3: "nivel_3",
+    }.get(nivel_int, "normal")
+
+
+def _validar_trio_niveles(recurso, datos_recurso, base):
+    fusion = dict(base)
+    for clave in ("nivel_1", "nivel_2", "nivel_3"):
+        if clave in datos_recurso and datos_recurso[clave] is not None:
+            try:
+                fusion[clave] = round(float(datos_recurso[clave]), 1)
+            except (TypeError, ValueError):
+                raise ValueError("Valor numerico invalido en %s.%s" % (recurso, clave))
+    n1, n2, n3 = fusion["nivel_1"], fusion["nivel_2"], fusion["nivel_3"]
+    if not (1.0 <= n1 < n2 < n3 <= 100.0):
+        raise ValueError(
+            "Umbrales de %s invalidos (%.1f, %.1f, %.1f): se requiere 1 <= nivel_1 < nivel_2 < nivel_3 <= 100"
+            % (recurso, n1, n2, n3)
+        )
+    return fusion
+
+
 class AlmacenBitacora:
     def __init__(
         self,
@@ -64,18 +126,27 @@ class AlmacenBitacora:
             self.ruta_db = os.path.join(directorio, "bitacora.db")
         else:
             self.ruta_db = ruta_db
-        self._lock = threading.Lock()           # incidencias (JSON + SQLite)
-        self._lock_alertas = threading.Lock()   # alertas_telegram (JSON + SQLite)
-        self._lock_auditoria = threading.Lock() # logs y contadores en memoria
-        self._lock_db = threading.Lock()        # serializa commits SQLite entre tablas
+        self._lock = threading.Lock()
+        self._lock_alertas = threading.Lock()
+        self._lock_auditoria = threading.Lock()
+        self._lock_config = threading.Lock()
+        self._lock_nodos = threading.Lock()
+        self._lock_db = threading.Lock()
         self._incidencias = []
         self._siguiente_id = 1
         self._logs = deque(maxlen=MAX_LOGS)
         self._id_log = 0
-        self._contadores = {"total": 0, "por_metodo": {}, "por_familia": {}, "por_metodo_familia": {}}
+        self._contadores = {
+            "total": 0,
+            "por_metodo": {},
+            "por_familia": {},
+            "por_metodo_familia": {},
+        }
+        self._umbrales = None
         self._inicializar_db()
         self.cargar()
         self._sincronizar_alertas_inicial()
+        self._cargar_umbrales_inicial()
 
     # ------------------------------------------------------------------
     # SQLite indexado (bitacora.db)
@@ -118,8 +189,51 @@ class AlmacenBitacora:
                     detalle TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_alertas_fecha ON alertas_telegram(fecha);
+
+                CREATE TABLE IF NOT EXISTS configuracion (
+                    clave TEXT PRIMARY KEY,
+                    valor_json TEXT NOT NULL,
+                    actualizado_en TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS nodos (
+                    nodo_id TEXT PRIMARY KEY,
+                    nombre TEXT NOT NULL,
+                    rol TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    mac TEXT DEFAULT '',
+                    usuario TEXT DEFAULT '',
+                    cpu_porcentaje REAL DEFAULT 0.0,
+                    ram_porcentaje REAL DEFAULT 0.0,
+                    disco_porcentaje REAL DEFAULT 0.0,
+                    nivel_alerta TEXT DEFAULT 'normal',
+                    puertos_vigilados TEXT DEFAULT '[]',
+                    puertos_expuestos TEXT DEFAULT '[]',
+                    estado_admin TEXT DEFAULT 'activo',
+                    accion_pendiente TEXT DEFAULT '',
+                    diagnostico TEXT DEFAULT '',
+                    ultima_conexion TEXT NOT NULL,
+                    epoch REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dispositivos_mac (
+                    mac TEXT PRIMARY KEY,
+                    nombre_asociado TEXT NOT NULL,
+                    nombre_fijo INTEGER DEFAULT 0,
+                    usuario TEXT DEFAULT '',
+                    rol TEXT DEFAULT '',
+                    ultima_ip TEXT DEFAULT '',
+                    actualizado_en TEXT NOT NULL
+                );
                 """
             )
+            columnas_nodos = {
+                f["name"] for f in conn.execute("PRAGMA table_info(nodos)").fetchall()
+            }
+            if "mac" not in columnas_nodos:
+                conn.execute("ALTER TABLE nodos ADD COLUMN mac TEXT DEFAULT ''")
+            if "usuario" not in columnas_nodos:
+                conn.execute("ALTER TABLE nodos ADD COLUMN usuario TEXT DEFAULT ''")
             conn.commit()
 
     def _sincronizar_incidencias_db(self):
@@ -200,7 +314,348 @@ class AlmacenBitacora:
                 conn.commit()
 
     # ------------------------------------------------------------------
-    # Persistencia
+    # Configuracion dinamica de umbrales (3 niveles)
+    # ------------------------------------------------------------------
+    def _cargar_umbrales_inicial(self):
+        por_defecto = config.umbrales_por_defecto()
+        por_defecto["actualizado_en"] = _ahora()
+        por_defecto["actualizado_por"] = "config_inicial"
+        with self._lock_config:
+            with self._lock_db, closing(self._conectar_db()) as conn:
+                fila = conn.execute(
+                    "SELECT valor_json FROM configuracion WHERE clave = 'umbrales'"
+                ).fetchone()
+            if fila:
+                try:
+                    guardado = json.loads(fila["valor_json"])
+                    if isinstance(guardado, dict) and "cpu" in guardado and "ram" in guardado:
+                        self._umbrales = guardado
+                        return
+                except ValueError:
+                    pass
+            self._umbrales = por_defecto
+            self._guardar_umbrales_db(self._umbrales)
+
+    def _guardar_umbrales_db(self, datos):
+        hora = datos.get("actualizado_en") or _ahora()
+        with self._lock_db, closing(self._conectar_db()) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO configuracion (clave, valor_json, actualizado_en)
+                VALUES ('umbrales', ?, ?)
+                """,
+                (json.dumps(datos, ensure_ascii=False), hora),
+            )
+            conn.commit()
+
+    def obtener_umbrales(self):
+        with self._lock_config:
+            return copy.deepcopy(self._umbrales)
+
+    def actualizar_umbrales(self, cambios, origen="admin"):
+        if not isinstance(cambios, dict) or not cambios:
+            raise ValueError("Se requiere un objeto JSON con los parametros a modificar")
+        with self._lock_config:
+            nuevo = copy.deepcopy(self._umbrales)
+            modificados = False
+
+            # Formato abreviado opcional: {"recurso": "cpu", "nivel_1": 60, "nivel_2": 80, "nivel_3": 98}
+            if "recurso" in cambios:
+                rec = str(cambios.get("recurso", "")).strip().lower()
+                if rec not in ("cpu", "ram", "disco"):
+                    raise ValueError("Recurso invalido: usa cpu, ram o disco")
+                nuevo[rec] = _validar_trio_niveles(rec, cambios, nuevo[rec])
+                modificados = True
+
+            for rec in ("cpu", "ram", "disco"):
+                if rec in cambios:
+                    if not isinstance(cambios[rec], dict):
+                        raise ValueError("El campo '%s' debe ser un objeto con nivel_1, nivel_2, nivel_3" % rec)
+                    nuevo[rec] = _validar_trio_niveles(rec, cambios[rec], nuevo[rec])
+                    modificados = True
+
+            if "intervalo_segundos" in cambios and cambios["intervalo_segundos"] is not None:
+                try:
+                    interv = int(cambios["intervalo_segundos"])
+                except (TypeError, ValueError):
+                    raise ValueError("intervalo_segundos debe ser un entero")
+                if not (2 <= interv <= 3600):
+                    raise ValueError("intervalo_segundos debe estar entre 2 y 3600 segundos")
+                nuevo["intervalo_segundos"] = interv
+                modificados = True
+
+            if "umbral_abiertas" in cambios and cambios["umbral_abiertas"] is not None:
+                try:
+                    abiertas = int(cambios["umbral_abiertas"])
+                except (TypeError, ValueError):
+                    raise ValueError("umbral_abiertas debe ser un entero")
+                if not (1 <= abiertas <= 100):
+                    raise ValueError("umbral_abiertas debe estar entre 1 y 100")
+                nuevo["umbral_abiertas"] = abiertas
+                modificados = True
+
+            if not modificados:
+                raise ValueError("No se incluyeron parametros de umbral reconocidos")
+
+            nuevo["actualizado_en"] = _ahora()
+            nuevo["actualizado_por"] = str(origen or "admin")
+            self._umbrales = nuevo
+            self._guardar_umbrales_db(nuevo)
+
+        self.registrar_evento(
+            "UMBRALES_ACTUALIZADOS",
+            str(origen or "admin"),
+            "CPU=%s RAM=%s Disco=%s (%ds)"
+            % (
+                list(nuevo["cpu"].values()),
+                list(nuevo["ram"].values()),
+                list(nuevo["disco"].values()),
+                nuevo["intervalo_segundos"],
+            ),
+        )
+        return copy.deepcopy(nuevo)
+
+    # ------------------------------------------------------------------
+    # Padron de nodos / clientes conectados en la LAN del router (IP + MAC)
+    # ------------------------------------------------------------------
+    def _fila_a_nodo(self, fila, ahora_epoch, ventana_linea):
+        edad = max(0, int(round(ahora_epoch - float(fila["epoch"]))))
+        try:
+            vigilados = json.loads(fila["puertos_vigilados"] or "[]")
+        except ValueError:
+            vigilados = []
+        try:
+            expuestos = json.loads(fila["puertos_expuestos"] or "[]")
+        except ValueError:
+            expuestos = []
+        claves = fila.keys()
+        return {
+            "nodo_id": fila["nodo_id"],
+            "nombre": fila["nombre"],
+            "rol": fila["rol"],
+            "ip": fila["ip"],
+            "mac": (fila["mac"] if "mac" in claves else "") or "",
+            "usuario": (fila["usuario"] if "usuario" in claves else "") or "",
+            "cpu_porcentaje": round(float(fila["cpu_porcentaje"] or 0.0), 1),
+            "ram_porcentaje": round(float(fila["ram_porcentaje"] or 0.0), 1),
+            "disco_porcentaje": round(float(fila["disco_porcentaje"] or 0.0), 1),
+            "nivel_alerta": fila["nivel_alerta"] or "normal",
+            "puertos_vigilados": vigilados,
+            "puertos_expuestos": expuestos,
+            "estado_admin": fila["estado_admin"] or "activo",
+            "accion_pendiente": fila["accion_pendiente"] or "",
+            "diagnostico": fila["diagnostico"] or "",
+            "ultima_conexion": fila["ultima_conexion"],
+            "segundos_sin_reporte": edad,
+            "en_linea": edad <= ventana_linea,
+        }
+
+    def registrar_latido_nodo(self, datos, ip_remota=None, consumir_accion=True):
+        if not isinstance(datos, dict):
+            raise ValueError("Datos de nodo invalidos")
+        nodo_id = _texto_obligatorio(datos.get("nodo_id"), "nodo_id").lower().replace(" ", "-")[:64]
+        nombre = str(datos.get("nombre") or nodo_id).strip()[:80]
+        rol = str(datos.get("rol") or "agente").strip().lower()
+        if rol not in ROLES_NODO_VALIDOS:
+            rol = "cliente"
+        ip = str(datos.get("ip") or ip_remota or "127.0.0.1").strip()
+        mac = config.normalizar_mac(datos.get("mac")) or config.obtener_mac_por_ip(ip)
+        usuario = str(datos.get("usuario") or "").strip()[:40]
+        es_servidor = bool(datos.get("es_servidor")) or rol == "servidor"
+        forzar_nombre = bool(datos.get("forzar_nombre"))
+
+        # Si proviene de un navegador y conocemos la MAC fisica (distinta del servidor local), unificar por MAC
+        id_anterior_web = None
+        if mac and nodo_id.startswith("web-"):
+            id_anterior_web = nodo_id
+            sufijo_local = "-local" if mac == config.MAC_LOCAL_DETECTADA else ""
+            nodo_id = "mac-" + mac.replace(":", "") + sufijo_local
+
+        cpu = round(float(datos.get("cpu_porcentaje") or 0.0), 1)
+        ram = round(float(datos.get("ram_porcentaje") or 0.0), 1)
+        disco = round(float(datos.get("disco_porcentaje") or 0.0), 1)
+
+        umbrales = self.obtener_umbrales()
+        nivel_max = max(
+            clasificar_nivel(cpu, umbrales["cpu"]),
+            clasificar_nivel(ram, umbrales["ram"]),
+            clasificar_nivel(disco, umbrales["disco"]),
+        )
+        expuestos = datos.get("puertos_expuestos")
+        if not isinstance(expuestos, list):
+            expuestos = []
+        vigilados = datos.get("puertos_vigilados")
+        if not isinstance(vigilados, list):
+            vigilados = []
+        if expuestos and nivel_max < 2:
+            nivel_max = 2
+        nivel_txt = etiqueta_nivel(nivel_max)
+        diagnostico = str(datos.get("diagnostico") or "").strip()[:300]
+
+        hora = _ahora()
+        ahora_ep = time.time()
+        ventana = max(umbrales["intervalo_segundos"] * 3, 60)
+
+        with self._lock_nodos:
+            with self._lock_db, closing(self._conectar_db()) as conn:
+                if id_anterior_web and id_anterior_web != nodo_id:
+                    conn.execute("DELETE FROM nodos WHERE nodo_id = ?", (id_anterior_web,))
+
+                # Consultar asociacion persistente por direccion MAC (sin que el demonio servidor pise clientes)
+                if mac and not es_servidor:
+                    reg_mac = conn.execute(
+                        "SELECT nombre_asociado, nombre_fijo, usuario, rol FROM dispositivos_mac WHERE mac = ?",
+                        (mac,),
+                    ).fetchone()
+                    fijo_actual = 1 if forzar_nombre else (reg_mac["nombre_fijo"] if reg_mac else 0)
+                    if reg_mac and reg_mac["nombre_fijo"] and not forzar_nombre:
+                        nombre = reg_mac["nombre_asociado"]
+                    if not usuario and reg_mac and reg_mac["usuario"]:
+                        usuario = reg_mac["usuario"]
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO dispositivos_mac (
+                            mac, nombre_asociado, nombre_fijo, usuario, rol, ultima_ip, actualizado_en
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mac,
+                            nombre,
+                            fijo_actual,
+                            usuario,
+                            rol,
+                            ip,
+                            hora,
+                        ),
+                    )
+
+                existente = conn.execute(
+                    "SELECT estado_admin, accion_pendiente, diagnostico, mac, usuario FROM nodos WHERE nodo_id = ?",
+                    (nodo_id,),
+                ).fetchone()
+                estado_admin = existente["estado_admin"] if existente else "activo"
+                accion_actual = existente["accion_pendiente"] if existente else ""
+                if not diagnostico and existente:
+                    diagnostico = existente["diagnostico"] or ""
+                if not mac and existente:
+                    mac = existente["mac"] or ""
+                if not usuario and existente:
+                    usuario = existente["usuario"] or ""
+                nueva_accion = "" if consumir_accion else accion_actual
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO nodos (
+                        nodo_id, nombre, rol, ip, mac, usuario, cpu_porcentaje, ram_porcentaje,
+                        disco_porcentaje, nivel_alerta, puertos_vigilados, puertos_expuestos,
+                        estado_admin, accion_pendiente, diagnostico, ultima_conexion, epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        nodo_id,
+                        nombre,
+                        rol,
+                        ip,
+                        mac,
+                        usuario,
+                        cpu,
+                        ram,
+                        disco,
+                        nivel_txt,
+                        json.dumps(vigilados),
+                        json.dumps(expuestos),
+                        estado_admin,
+                        nueva_accion,
+                        diagnostico,
+                        hora,
+                        ahora_ep,
+                    ),
+                )
+                conn.commit()
+                fila = conn.execute("SELECT * FROM nodos WHERE nodo_id = ?", (nodo_id,)).fetchone()
+                nodo = self._fila_a_nodo(fila, ahora_ep, ventana)
+        return nodo, accion_actual, umbrales
+
+    def listar_nodos(self):
+        umbrales = self.obtener_umbrales()
+        ventana = max(umbrales["intervalo_segundos"] * 3, 60)
+        ahora_ep = time.time()
+        with self._lock_nodos:
+            with self._lock_db, closing(self._conectar_db()) as conn:
+                filas = conn.execute(
+                    "SELECT * FROM nodos ORDER BY CASE rol WHEN 'servidor' THEN 0 ELSE 1 END, nombre ASC"
+                ).fetchall()
+        return [self._fila_a_nodo(f, ahora_ep, ventana) for f in filas]
+
+    def administrar_nodo(
+        self,
+        nodo_id,
+        estado_admin=None,
+        accion=None,
+        diagnostico=None,
+        nombre=None,
+        usuario=None,
+        origen="admin",
+    ):
+        umbrales = self.obtener_umbrales()
+        ventana = max(umbrales["intervalo_segundos"] * 3, 60)
+        ahora_ep = time.time()
+        with self._lock_nodos:
+            with self._lock_db, closing(self._conectar_db()) as conn:
+                fila = conn.execute("SELECT * FROM nodos WHERE nodo_id = ?", (nodo_id,)).fetchone()
+                if fila is None:
+                    return None
+                nuevo_estado = fila["estado_admin"]
+                if estado_admin is not None:
+                    if estado_admin not in ESTADOS_ADMIN_NODO:
+                        raise ValueError("estado_admin invalido: usa activo o mantenimiento")
+                    nuevo_estado = estado_admin
+                nueva_accion = fila["accion_pendiente"]
+                if accion is not None:
+                    if accion not in ACCIONES_NODO_VALIDAS:
+                        raise ValueError("accion invalida: usa escanear_ahora, mitigar o vacio")
+                    nueva_accion = accion
+                nuevo_diag = fila["diagnostico"] if diagnostico is None else str(diagnostico)[:300]
+                nuevo_nombre = fila["nombre"] if not nombre else str(nombre).strip()[:80]
+                nuevo_usuario = fila["usuario"] if usuario is None else str(usuario).strip()[:40]
+
+                conn.execute(
+                    """
+                    UPDATE nodos
+                    SET nombre = ?, usuario = ?, estado_admin = ?, accion_pendiente = ?, diagnostico = ?
+                    WHERE nodo_id = ?
+                    """,
+                    (nuevo_nombre, nuevo_usuario, nuevo_estado, nueva_accion, nuevo_diag, nodo_id),
+                )
+                mac_nodo = fila["mac"] or ""
+                if mac_nodo and (nombre or usuario is not None):
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO dispositivos_mac (
+                            mac, nombre_asociado, nombre_fijo, usuario, rol, ultima_ip, actualizado_en
+                        ) VALUES (?, ?, 1, ?, ?, ?, ?)
+                        """,
+                        (mac_nodo, nuevo_nombre, nuevo_usuario, fila["rol"], fila["ip"], _ahora()),
+                    )
+                conn.commit()
+                actualizada = conn.execute("SELECT * FROM nodos WHERE nodo_id = ?", (nodo_id,)).fetchone()
+                nodo = self._fila_a_nodo(actualizada, ahora_ep, ventana)
+        self.registrar_evento(
+            "NODO_ADMINISTRADO",
+            str(origen),
+            "%s -> nombre=%s estado=%s accion=%s" % (nodo_id, nuevo_nombre, nuevo_estado, nueva_accion or "ninguna"),
+        )
+        return nodo
+
+    def eliminar_nodo(self, nodo_id):
+        with self._lock_nodos:
+            with self._lock_db, closing(self._conectar_db()) as conn:
+                cur = conn.execute("DELETE FROM nodos WHERE nodo_id = ?", (nodo_id,))
+                conn.commit()
+                return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Persistencia JSON y carga inicial
     # ------------------------------------------------------------------
     @staticmethod
     def _escribir_atomico(ruta, datos):
@@ -217,7 +672,6 @@ class AlmacenBitacora:
 
     @staticmethod
     def _leer_json(ruta):
-        """Lee un JSON; si esta corrupto lo aparta y devuelve None."""
         if not os.path.exists(ruta):
             return None
         try:
@@ -228,7 +682,6 @@ class AlmacenBitacora:
             return None
 
     def cargar(self):
-        """Carga incidencias desde JSON (o SQLite si aun no hay JSON) y sincroniza."""
         with self._lock:
             archivo_existia = os.path.exists(self.ruta_incidencias)
             datos = self._leer_json(self.ruta_incidencias)
@@ -270,7 +723,7 @@ class AlmacenBitacora:
             self._guardar_sin_lock()
 
     # ------------------------------------------------------------------
-    # Incidencias (contrato docs/CONTRATO_API.md, seccion 3.1)
+    # Incidencias (contrato CRUD)
     # ------------------------------------------------------------------
     def crear_incidencia(self, tipo, descripcion, estado="abierta", origen=None):
         tipo = _texto_obligatorio(tipo, "tipo")
@@ -375,7 +828,6 @@ class AlmacenBitacora:
             return True
 
     def resumen_por_fecha(self, fecha_iso):
-        """Consulta SQLite indexada (idx_incidencias_fecha / idx_alertas_fecha) por YYYY-MM-DD."""
         with self._lock_db, closing(self._conectar_db()) as conn:
             filas = conn.execute(
                 """
@@ -435,7 +887,6 @@ class AlmacenBitacora:
             return datos if isinstance(datos, list) else []
 
     def registrar_alerta(self, evento):
-        """Agrega un evento asignandole id_alerta y hora; persiste en SQLite y JSON."""
         with self._lock_alertas:
             datos = self._leer_json(self.ruta_alertas)
             alertas = datos if isinstance(datos, list) else []
@@ -496,7 +947,6 @@ class AlmacenBitacora:
             fila[familia] = fila.get(familia, 0) + 1
 
     def registrar_evento(self, tipo, cliente, detalle):
-        """Eventos no HTTP: TLS_RECHAZADO, CONEXION_INTERRUMPIDA..."""
         with self._lock_auditoria:
             self._id_log += 1
             self._logs.append(

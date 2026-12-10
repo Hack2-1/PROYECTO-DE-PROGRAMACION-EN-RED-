@@ -1,9 +1,7 @@
-"""Cliente generador de incidencias de prueba y evidencia de alertas en Telegram.
+"""Cliente independiente de pruebas escalonadas (Nivel 1: 60-65%, Nivel 2: 80%, Nivel 3: 98%).
 
-Permite simular los escenarios de umbral del proyecto (pico de CPU, saturacion
-de RAM, alteracion de seguridad sin TLS y acumulacion >= 3 incidencias abiertas)
-para verificar en vivo que el servidor las registra en SQLite/JSON y envia las
-alertas correspondientes al Bot de Telegram (@monitor_incidentes_bot).
+Permite probar los 3 niveles de umbrales realistas en red local (IP del router),
+deteccion real de puerto TCP sin autorizacion y respuesta de mitigacion.
 """
 
 import argparse
@@ -14,7 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from agente_puertos import ejecutar_escaneo
+from agente_puertos import ejecutar_escaneo, obtener_ip_local
 
 
 def _cabeceras(api_key=None, con_json=False):
@@ -41,10 +39,11 @@ def _get_json(url_servidor, ruta, ruta_certificado, api_key=None):
         return None, None
 
 
-def enviar_incidencia_prueba(url_servidor, ruta_certificado, tipo, descripcion, api_key=None):
-    """Envia POST /incidencias al servidor HTTPS y devuelve (codigo_http, cuerpo)."""
+def enviar_incidencia_prueba(url_servidor, ruta_certificado, tipo, descripcion, api_key=None, origen=None):
     url = f"{url_servidor.rstrip('/')}/incidencias"
     payload = {"tipo": tipo, "descripcion": descripcion}
+    if origen:
+        payload["origen"] = origen
     try:
         resp = requests.post(
             url,
@@ -58,54 +57,104 @@ def enviar_incidencia_prueba(url_servidor, ruta_certificado, tipo, descripcion, 
         except ValueError:
             cuerpo = {"respuesta": resp.text}
         if resp.status_code == 201:
-            print(
-                f"[OK] Incidencia #{cuerpo.get('id')} registrada "
-                f"({cuerpo.get('tipo')}): {cuerpo.get('descripcion')}"
-            )
+            print(f"[OK] Incidencia #{cuerpo.get('id')} ({cuerpo.get('tipo')}): {cuerpo.get('descripcion')}")
         else:
-            print(f"[AVISO] Servidor respondio HTTP {resp.status_code}: {cuerpo}")
+            print(f"[AVISO] HTTP {resp.status_code}: {cuerpo}")
         return resp.status_code, cuerpo
     except requests.RequestException as exc:
-        print(f"[ERROR] No se pudo conectar con {url}: {exc}")
+        print(f"[ERROR] Sin conexion con {url}: {exc}")
         return None, None
 
 
 def obtener_evidencia_alertas(url_servidor, ruta_certificado, api_key=None):
-    """Consulta /salud, /incidencias, /alertas y /contadores como evidencia."""
     cod_salud, salud = _get_json(url_servidor, "/salud", ruta_certificado, api_key)
     cod_inc, incidencias = _get_json(url_servidor, "/incidencias", ruta_certificado, api_key)
     cod_al, alertas = _get_json(url_servidor, "/alertas", ruta_certificado, api_key)
     cod_cnt, contadores = _get_json(url_servidor, "/contadores", ruta_certificado, api_key)
+    cod_nod, nodos = _get_json(url_servidor, "/nodos", ruta_certificado, api_key)
 
     return {
         "salud": salud if cod_salud == 200 and isinstance(salud, dict) else {},
         "incidencias": incidencias if cod_inc == 200 and isinstance(incidencias, list) else [],
         "alertas": alertas if cod_al == 200 and isinstance(alertas, list) else [],
         "contadores": contadores if cod_cnt == 200 and isinstance(contadores, dict) else {},
+        "nodos": nodos if cod_nod == 200 and isinstance(nodos, list) else [],
     }
 
 
-def escenario_umbral_cpu(url, cert, api_key=None, porcentaje=96.0):
-    """Dispara umbral critico directo (1/1) simulando pico de CPU."""
-    print(f"\n--- Escenario 1: Pico de CPU ({porcentaje:.1f}%) ---")
-    descripcion = (
-        f"Uso critico de CPU en servidor: {porcentaje:.1f}% (supera umbral de 85%)"
-    )
-    return enviar_incidencia_prueba(url, cert, "incidente", descripcion, api_key=api_key)
+def _clasificar_porcentaje(porcentaje, n1=60.0, n2=80.0, n3=98.0):
+    if porcentaje >= n3:
+        return "incidente", "Nivel 3 EMERGENCIA"
+    if porcentaje >= n2:
+        # Compatible: >= 80% envia incidente/alerta prioritaria que notifica Telegram
+        return ("incidente" if porcentaje >= 85.0 else "alerta_nivel2"), "Nivel 2 Prioritario"
+    return "alerta", "Nivel 1 Preventivo"
 
 
-def escenario_umbral_ram(url, cert, api_key=None, porcentaje=93.5):
-    """Dispara umbral critico directo (1/1) simulando saturacion de RAM."""
-    print(f"\n--- Escenario 2: Saturacion de RAM ({porcentaje:.1f}%) ---")
-    descripcion = (
-        f"Saturacion de memoria RAM en servidor: {porcentaje:.1f}% (supera umbral de 85%)"
+def escenario_nivel1_preventivo(url, cert, api_key=None, cpu=62.0, ram=66.0):
+    """Prueba Nivel 1 realista: CPU ~62% y RAM ~66% (supera 60%/65% sin llegar a 80%)."""
+    print(f"\n--- Prueba Nivel 1 Preventivo (CPU {cpu:.1f}%, RAM {ram:.1f}%) ---")
+    r1 = enviar_incidencia_prueba(
+        url,
+        cert,
+        "alerta",
+        f"Aviso preventivo de CPU [Nivel 1]: {cpu:.1f}% (umbral N1 >= 60%)",
+        api_key=api_key,
     )
-    return enviar_incidencia_prueba(url, cert, "incidente", descripcion, api_key=api_key)
+    r2 = enviar_incidencia_prueba(
+        url,
+        cert,
+        "alerta",
+        f"Aviso preventivo de RAM [Nivel 1]: {ram:.1f}% (umbral N1 >= 65%)",
+        api_key=api_key,
+    )
+    return r1, r2
+
+
+def escenario_umbral_cpu(url, cert, api_key=None, porcentaje=80.0):
+    """Prueba de umbral de CPU (por defecto 80.0% Nivel 2; >=98% Nivel 3)."""
+    tipo, etiqueta = _clasificar_porcentaje(porcentaje, 60.0, 80.0, 98.0)
+    print(f"\n--- Prueba CPU {etiqueta} ({porcentaje:.1f}%) ---")
+    descripcion = f"Uso de CPU en servidor [{etiqueta}]: {porcentaje:.1f}% (umbral superado)"
+    return enviar_incidencia_prueba(url, cert, tipo, descripcion, api_key=api_key)
+
+
+def escenario_umbral_ram(url, cert, api_key=None, porcentaje=80.0):
+    """Prueba de umbral de RAM (por defecto 80.0% Nivel 2; 65% Nivel 1)."""
+    tipo, etiqueta = _clasificar_porcentaje(porcentaje, 65.0, 80.0, 98.0)
+    print(f"\n--- Prueba RAM {etiqueta} ({porcentaje:.1f}%) ---")
+    descripcion = f"Uso de memoria RAM en servidor [{etiqueta}]: {porcentaje:.1f}% (umbral superado)"
+    return enviar_incidencia_prueba(url, cert, tipo, descripcion, api_key=api_key)
+
+
+def escenario_emergencia_nivel3(url, cert, api_key=None, porcentaje=98.5):
+    """Prueba Nivel 3 (>=98%): dispara emergencia inmediata y ejecuta mitigacion."""
+    print(f"\n--- Prueba Nivel 3 Emergencia Inmediata ({porcentaje:.1f}%) + Mitigacion ---")
+    cod, inc = enviar_incidencia_prueba(
+        url,
+        cert,
+        "incidente",
+        f"EMERGENCIA CRITICA de CPU [Nivel 3]: {porcentaje:.1f}% (supera 98%) — requiere mitigacion inmediata",
+        api_key=api_key,
+    )
+    if cod == 201 and isinstance(inc, dict):
+        try:
+            r_mit = requests.post(
+                f"{url.rstrip('/')}/mitigar",
+                json={"incidencia_id": inc.get("id")},
+                headers=_cabeceras(api_key=api_key, con_json=True),
+                verify=cert,
+                timeout=10,
+            )
+            if r_mit.status_code == 200:
+                print(f"[MITIGACION] {r_mit.json().get('detalle')}")
+        except requests.RequestException:
+            pass
+    return cod, inc
 
 
 def escenario_alteracion_seguridad(url, cert, api_key=None):
-    """Provoca un rechazo TLS con HTTP plano y reporta alteracion de seguridad."""
-    print("\n--- Escenario 3: Alteracion de seguridad (intento sin TLS) ---")
+    print("\n--- Prueba Alteracion de Seguridad (intento HTTP plano sin TLS) ---")
     partes = urlsplit(url)
     host = partes.hostname or "127.0.0.1"
     puerto = partes.port or 8443
@@ -116,33 +165,26 @@ def escenario_alteracion_seguridad(url, cert, api_key=None):
                 sock.recv(256)
             except OSError:
                 pass
-        print(f"[INFO] Peticion HTTP plano rechazada por TLS en {host}:{puerto}.")
+        print(f"[INFO] Sonda HTTP plano rechazada por TLS en {host}:{puerto}.")
     except OSError as exc:
         print(f"[AVISO] No se pudo enviar sonda HTTP plano: {exc}")
 
-    descripcion = (
-        f"Alteracion de seguridad en servidor: intento de acceso sin TLS detectado en puerto {puerto}"
-    )
+    descripcion = f"Alteracion de seguridad: intento de acceso sin TLS en puerto {puerto}"
     return enviar_incidencia_prueba(url, cert, "incidente", descripcion, api_key=api_key)
 
 
 def escenario_acumulacion_tres_abiertas(url, cert, api_key=None):
-    """Registra 3 incidencias abiertas para activar UMBRAL_ACUMULACION (>= 3)."""
-    print("\n--- Escenario 4: Acumulacion de 3 incidencias abiertas ---")
+    print("\n--- Prueba Acumulacion de 3 Alertas Abiertas ---")
     eventos = (
         ("vulnerabilidad", "Caja 1: Puerto no autorizado abierto: 21 (FTP)"),
-        ("vulnerabilidad", "Caja 2: Puerto no autorizado abierto: 445 (SMB)"),
-        ("alerta", "Espacio en disco critico en servidor: 91.0% (supera umbral de 90%)"),
+        ("alerta", "Caja 2: Aviso preventivo RAM [Nivel 1]: 67.0% (>= 65%)"),
+        ("alerta", "Servidor: Aviso preventivo Disco [Nivel 1]: 74.0% (>= 70%)"),
     )
-    resultados = []
-    for tipo, descripcion in eventos:
-        resultados.append(enviar_incidencia_prueba(url, cert, tipo, descripcion, api_key=api_key))
-    return resultados
+    return [enviar_incidencia_prueba(url, cert, t, d, api_key=api_key) for t, d in eventos]
 
 
 def escenario_puerto_no_autorizado(url, cert, api_key=None, puerto_preferido=2323):
-    """Abre un puerto TCP sin autorizacion y deja que agente_puertos.py lo detecte."""
-    print(f"\n--- Escenario 5: Puerto TCP abierto sin autorizacion ({puerto_preferido}) ---")
+    print(f"\n--- Prueba Puerto TCP sin Autorizacion ({puerto_preferido}) ---")
     servidor_prueba = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     servidor_prueba.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -152,7 +194,7 @@ def escenario_puerto_no_autorizado(url, cert, api_key=None, puerto_preferido=232
             servidor_prueba.bind(("127.0.0.1", 0))
         servidor_prueba.listen(1)
         puerto_abierto = servidor_prueba.getsockname()[1]
-        print(f"[INFO] Servicio temporal escuchando sin autorizacion en 127.0.0.1:{puerto_abierto}.")
+        print(f"[INFO] Socket escucha temporal abierto en 127.0.0.1:{puerto_abierto}.")
         return ejecutar_escaneo(
             host="127.0.0.1",
             puertos=[puerto_abierto],
@@ -166,156 +208,96 @@ def escenario_puerto_no_autorizado(url, cert, api_key=None, puerto_preferido=232
 
 
 def mostrar_evidencia(url, cert, api_key=None):
-    """Imprime evidencia legible de incidencias y alertas enviadas a Telegram."""
     evidencia = obtener_evidencia_alertas(url, cert, api_key=api_key)
     salud = evidencia["salud"]
     incidencias = evidencia["incidencias"]
     alertas = evidencia["alertas"]
-    contadores = evidencia["contadores"]
 
-    print("\n==================== EVIDENCIA DEL SISTEMA ====================")
+    print("\n==================== RESUMEN DE EVIDENCIA ====================")
     if salud:
-        recursos = salud.get("recursos", {})
+        rec = salud.get("recursos", {})
         print(
-            f"Servidor: {salud.get('estado', '?').upper()} | "
-            f"TLS: {salud.get('version_tls')} | "
-            f"CPU: {recursos.get('cpu_porcentaje', '?')}% | "
-            f"RAM: {recursos.get('ram_porcentaje', '?')}% | "
-            f"Disco: {recursos.get('disco_porcentaje', '?')}%"
+            f"Servidor: {salud.get('ip_lan', '?')}:{salud.get('puerto', 8443)} ({salud.get('version_tls')}) | "
+            f"CPU {rec.get('cpu_porcentaje', '?')}% | RAM {rec.get('ram_porcentaje', '?')}%"
         )
-    else:
-        print("Servidor: sin respuesta en /salud")
-
-    if contadores:
-        print(
-            f"Trafico auditado: {contadores.get('total', 0)} peticiones | "
-            f"Por familia: {contadores.get('por_familia', {})}"
-        )
-
-    print(f"\nIncidencias registradas en SQLite/JSON ({len(incidencias)}):")
-    for inc in incidencias[-8:]:
-        print(
-            f"  #{inc.get('id')} | {inc.get('hora')} | "
-            f"[{inc.get('tipo')}] ({inc.get('estado')}) {inc.get('descripcion')}"
-        )
-
-    print(f"\nBitacora de alertas hacia Telegram ({len(alertas)}):")
-    if not alertas:
-        print("  (Aun no hay alertas registradas)")
-    for al in alertas[-10:]:
-        print(
-            f"  Alerta #{al.get('id_alerta')} | {al.get('hora')} | "
-            f"Incidencia #{al.get('incidencia_id')} | {al.get('motivo')} | "
-            f"{al.get('estado_envio')} (HTTP {al.get('codigo_http')})"
-        )
-    print("===============================================================")
+    print(f"Incidencias totales: {len(incidencias)} | Alertas Telegram: {len(alertas)}")
+    for inc in incidencias[-6:]:
+        print(f"  #{inc.get('id')} [{inc.get('tipo')}] ({inc.get('estado')}) {inc.get('descripcion')}")
+    print("==============================================================")
     return evidencia
 
 
 def ejecutar_demo_completa(url, cert, api_key=None):
-    escenario_umbral_cpu(url, cert, api_key=api_key)
-    escenario_umbral_ram(url, cert, api_key=api_key)
-    escenario_alteracion_seguridad(url, cert, api_key=api_key)
-    escenario_acumulacion_tres_abiertas(url, cert, api_key=api_key)
+    escenario_nivel1_preventivo(url, cert, api_key=api_key)
+    escenario_umbral_cpu(url, cert, api_key=api_key, porcentaje=80.0)
+    escenario_umbral_ram(url, cert, api_key=api_key, porcentaje=80.0)
     escenario_puerto_no_autorizado(url, cert, api_key=api_key)
+    escenario_emergencia_nivel3(url, cert, api_key=api_key, porcentaje=98.5)
     return mostrar_evidencia(url, cert, api_key=api_key)
 
 
 def menu_interactivo(url, cert, api_key=None):
     while True:
-        print("\n=== CLIENTE DE PRUEBAS DE INCIDENCIAS Y ALERTAS TELEGRAM ===")
-        print("1. Levantar alerta critica por pico de CPU (96.0%)")
-        print("2. Levantar alerta critica por saturacion de RAM (93.5%)")
-        print("3. Simular alteracion de seguridad (HTTP plano sin TLS)")
-        print("4. Levantar alerta por acumulacion (3 incidencias abiertas)")
-        print("5. Provocar puerto TCP abierto sin autorizacion (deteccion real con sockets)")
-        print("6. Ejecutar demostracion completa (todos los escenarios tecnicos)")
-        print("7. Ver evidencia actual (/incidencias y /alertas Telegram)")
+        print(f"\n=== PRUEBAS DE UMBRALES Y SEGURIDAD ({url}) ===")
+        print("1. Nivel 1 Preventivo: CPU 62% y RAM 66% (registro sin spam)")
+        print("2. Nivel 2 Prioritario: CPU al 80.0% (alerta a Telegram)")
+        print("3. Nivel 2 Prioritario: RAM al 80.0% (alerta a Telegram)")
+        print("4. Nivel 3 Emergencia: CPU al 98.5% + Mitigacion automatica")
+        print("5. Puerto TCP abierto sin autorizacion (deteccion real por socket)")
+        print("6. Alteracion de seguridad (intento HTTP plano sin TLS)")
+        print("7. Acumulacion de 3 alertas abiertas")
+        print("8. Ejecutar bateria completa")
+        print("9. Ver resumen actual")
         print("0. Salir")
 
-        opcion = input("Opcion: ").strip()
-        if opcion == "0":
-            print("Cliente finalizado.")
+        op = input("Opcion: ").strip()
+        if op == "0":
             break
-        if opcion == "1":
-            escenario_umbral_cpu(url, cert, api_key=api_key)
-        elif opcion == "2":
-            escenario_umbral_ram(url, cert, api_key=api_key)
-        elif opcion == "3":
-            escenario_alteracion_seguridad(url, cert, api_key=api_key)
-        elif opcion == "4":
-            escenario_acumulacion_tres_abiertas(url, cert, api_key=api_key)
-        elif opcion == "5":
+        elif op == "1":
+            escenario_nivel1_preventivo(url, cert, api_key=api_key)
+        elif op == "2":
+            escenario_umbral_cpu(url, cert, api_key=api_key, porcentaje=80.0)
+        elif op == "3":
+            escenario_umbral_ram(url, cert, api_key=api_key, porcentaje=80.0)
+        elif op == "4":
+            escenario_emergencia_nivel3(url, cert, api_key=api_key, porcentaje=98.5)
+        elif op == "5":
             escenario_puerto_no_autorizado(url, cert, api_key=api_key)
-        elif opcion == "6":
+        elif op == "6":
+            escenario_alteracion_seguridad(url, cert, api_key=api_key)
+        elif op == "7":
+            escenario_acumulacion_tres_abiertas(url, cert, api_key=api_key)
+        elif op == "8":
             ejecutar_demo_completa(url, cert, api_key=api_key)
-        elif opcion == "7":
+        elif op == "9":
             mostrar_evidencia(url, cert, api_key=api_key)
-        else:
-            print("Opcion no valida.")
 
 
 def construir_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+    ip_def = obtener_ip_local()
+    parser = argparse.ArgumentParser(description="Pruebas de 3 niveles de umbral y puertos TCP.")
     parser.add_argument(
         "--url",
-        default=os.environ.get("BITACORA_URL", "https://localhost:8443"),
-        help="URL del servidor central (por defecto: https://localhost:8443)",
+        default=os.environ.get("BITACORA_URL", f"https://{ip_def}:8443"),
+        help="URL HTTPS del servidor en el router",
     )
-    parser.add_argument(
-        "--cert",
-        default=os.environ.get("BITACORA_CERT", "certificado.pem"),
-        help="Ruta al certificado TLS del servidor (por defecto: certificado.pem)",
-    )
-    parser.add_argument(
-        "--api-key",
-        default=os.environ.get("BITACORA_API_KEY", ""),
-        help="Clave X-API-Key opcional",
-    )
-    parser.add_argument(
-        "--escenario",
-        choices=("cpu", "ram", "alteracion", "acumulacion", "puerto", "demo"),
-        help="Ejecuta directamente un escenario sin abrir el menu",
-    )
-    parser.add_argument("--cpu", action="store_true", help="Simula pico de CPU 96%")
-    parser.add_argument("--ram", action="store_true", help="Simula saturacion de RAM 93.5%")
-    parser.add_argument("--alteracion", action="store_true", help="Simula alteracion sin TLS")
-    parser.add_argument("--acumulacion", action="store_true", help="Crea 3 incidencias abiertas")
-    parser.add_argument("--puerto", action="store_true", help="Abre puerto TCP sin autorizacion y lo detecta")
-    parser.add_argument("--demo", action="store_true", help="Ejecuta todos los escenarios")
-    parser.add_argument("--evidencia", action="store_true", help="Muestra tabla de evidencia")
+    parser.add_argument("--cert", default=os.environ.get("BITACORA_CERT", "certificado.pem"))
+    parser.add_argument("--api-key", default=os.environ.get("BITACORA_API_KEY", "equipo01-lan"))
+    parser.add_argument("--demo", action="store_true", help="Ejecuta bateria completa y termina")
+    parser.add_argument("--puerto-no-autorizado", action="store_true")
     return parser
 
 
-def main():
-    args = construir_parser().parse_args()
+def main(argv=None):
+    args = construir_parser().parse_args(argv)
     api_key = args.api_key.strip() or None
-
-    acciones = False
-    if args.demo or args.escenario == "demo":
+    if args.demo:
         ejecutar_demo_completa(args.url, args.cert, api_key=api_key)
         return 0
-    if args.cpu or args.escenario == "cpu":
-        escenario_umbral_cpu(args.url, args.cert, api_key=api_key)
-        acciones = True
-    if args.ram or args.escenario == "ram":
-        escenario_umbral_ram(args.url, args.cert, api_key=api_key)
-        acciones = True
-    if args.alteracion or args.escenario == "alteracion":
-        escenario_alteracion_seguridad(args.url, args.cert, api_key=api_key)
-        acciones = True
-    if args.acumulacion or args.escenario == "acumulacion":
-        escenario_acumulacion_tres_abiertas(args.url, args.cert, api_key=api_key)
-        acciones = True
-    if args.puerto or args.escenario == "puerto":
+    if args.puerto_no_autorizado:
         escenario_puerto_no_autorizado(args.url, args.cert, api_key=api_key)
-        acciones = True
-    if args.evidencia:
-        mostrar_evidencia(args.url, args.cert, api_key=api_key)
-        acciones = True
-
-    if not acciones:
-        menu_interactivo(args.url, args.cert, api_key=api_key)
+        return 0
+    menu_interactivo(args.url, args.cert, api_key=api_key)
     return 0
 
 

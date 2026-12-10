@@ -1,15 +1,10 @@
-"""F3 (Extra) - Motor de umbrales y Bot de Telegram (Eddi Michael).
+"""F3 (Extra) - Motor de 3 niveles de umbral y Bot de Telegram (Eddi Michael).
 
 Incluye:
-- NotificadorTelegram: evaluacion de umbrales y envio push (timeout=5) con
-  bitacora en SQLite + alertas_telegram.json.
-- BotComandos: hilo de long polling (getUpdates) con lista blanca
-  (ADMIN_CHAT_IDS) y comandos /estado, /incidencias, /dia, /fecha,
-  /contadores, /alertas y /ayuda.
-
-Uso manual:
-    python3 notificador_telegram.py --verificar   # getMe
-    python3 notificador_telegram.py --prueba      # sendMessage de prueba
+- NotificadorTelegram: evaluacion escalonada (Nivel 2 prioritario, Nivel 3 emergencia
+  inmediata y acumulacion de casos abiertos) con bitacora en SQLite + JSON.
+- BotComandos: long polling con lista blanca (ADMIN_CHAT_IDS) y comandos para consultar
+  estado, nodos en red, historial por dia y modificar umbrales/intervalo en vivo.
 """
 
 import argparse
@@ -24,19 +19,24 @@ import requests
 
 import config
 
-TIPOS_CRITICOS = ("incidente", "incidente_critico")
+TIPOS_CRITICOS = ("incidente", "incidente_critico", "emergencia")
+TIPOS_PRIORITARIOS = ("alerta_nivel2",)
 API = "https://api.telegram.org/bot%s/%s"
-MAX_TEXTO = 4000  # Telegram admite 4096 caracteres por mensaje
+MAX_TEXTO = 4000
 DIAS_SEMANA = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
 
 AYUDA = (
     "Comandos disponibles:\n"
-    "/estado - estado general del servidor\n"
+    "/estado - estado del servidor y recursos\n"
+    "/nodos - computadoras conectadas en el router\n"
+    "/umbrales - ver los 3 niveles de umbrales activos\n"
+    "/umbral <cpu|ram|disco> <n1> <n2> <n3> - cambiar umbrales en vivo\n"
+    "/intervalo <seg> - cambiar frecuencia de monitoreo\n"
+    "/mitigar [id|nodo] - ejecutar accion de mitigacion\n"
     "/incidencias - resumen y ultimas abiertas\n"
-    "/dia <dia|fecha> - reporte de un dia (ej. /dia miercoles, /dia ayer, /dia 2026-11-18)\n"
-    "/contadores - peticiones por metodo y familia\n"
-    "/alertas - ultimas alertas enviadas\n"
-    "/ayuda - esta lista"
+    "/dia <dia|fecha> - reporte de un dia (ej. /dia miercoles)\n"
+    "/contadores - trafico HTTP por metodo y familia\n"
+    "/alertas - ultimas alertas enviadas"
 )
 
 
@@ -54,7 +54,6 @@ def _normalizar_texto(texto):
 
 
 def resolver_fecha_dia(argumento, referencia=None):
-    """Resuelve 'hoy', 'ayer', dia de la semana o 'YYYY-MM-DD' -> (fecha_iso, nombre_dia)."""
     ref = referencia or datetime.now().astimezone().date()
     limpio = _normalizar_texto(argumento)
     if not limpio or limpio == "hoy":
@@ -81,7 +80,7 @@ def _formatear_uptime(segundos):
     return "%dm %02ds" % (minutos, seg)
 
 
-def _recortar(texto, largo=60):
+def _recortar(texto, largo=68):
     texto = " ".join(str(texto).split())
     return texto if len(texto) <= largo else texto[: largo - 3] + "..."
 
@@ -95,9 +94,11 @@ class NotificadorTelegram:
         self.timeout = timeout
 
     def _motivo(self, incidencia_nueva, lista_incidencias):
-        """Devuelve el motivo del umbral o None si queda bajo umbral."""
-        if str(incidencia_nueva.get("tipo", "")).lower() in TIPOS_CRITICOS:
+        tipo = str(incidencia_nueva.get("tipo", "")).lower()
+        if tipo in TIPOS_CRITICOS:
             return "UMBRAL_CRITICO_DIRECTO (1/1)"
+        if tipo in TIPOS_PRIORITARIOS:
+            return "UMBRAL_NIVEL_2_PRIORITARIO"
         abiertas = sum(1 for i in lista_incidencias if i.get("estado") == "abierta")
         if abiertas >= self.umbral:
             return "UMBRAL_ACUMULACION (%d abiertas >= %d)" % (abiertas, self.umbral)
@@ -105,15 +106,26 @@ class NotificadorTelegram:
 
     @staticmethod
     def _texto(incidencia, motivo):
+        tipo = str(incidencia.get("tipo", "")).lower()
+        encabezado = "ALERTA DE RED"
+        if "Nivel 3" in str(incidencia.get("descripcion", "")) or tipo == "emergencia":
+            encabezado = "EMERGENCIA CRITICA INMEDIATA (NIVEL 3)"
+        elif tipo in TIPOS_PRIORITARIOS:
+            encabezado = "ALERTA PRIORITARIA (NIVEL 2)"
+        origen = incidencia.get("origen")
+        linea_origen = f"Origen: {origen}\n" if origen else ""
         return (
-            "ALERTA DE RED - Incidencia #%s\n"
+            "%s - Incidencia #%s\n"
             "Tipo: %s\n"
-            "Descripcion: %s\n"
-            "Motivo: %s\n"
+            "%s"
+            "Detalle: %s\n"
+            "Regla: %s\n"
             "Hora: %s"
             % (
+                encabezado,
                 incidencia.get("id"),
                 incidencia.get("tipo"),
+                linea_origen,
                 incidencia.get("descripcion"),
                 motivo,
                 incidencia.get("hora"),
@@ -121,7 +133,6 @@ class NotificadorTelegram:
         )
 
     def evaluar_umbral_telegram(self, incidencia_nueva, lista_incidencias):
-        """Evalua el umbral y, si aplica, notifica y registra. Nunca lanza excepciones."""
         try:
             motivo = self._motivo(incidencia_nueva, lista_incidencias)
             if motivo is None:
@@ -135,7 +146,7 @@ class NotificadorTelegram:
             registro = self.almacen.registrar_alerta(evento)
             registro["alerta"] = True
             return registro
-        except Exception as exc:  # el hilo HTTP jamas debe caerse por la alerta
+        except Exception as exc:
             return {"alerta": False, "resultado": "ERROR_INTERNO", "detalle": type(exc).__name__}
 
     def _enviar(self, texto):
@@ -152,7 +163,6 @@ class NotificadorTelegram:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            # Solo el nombre de la excepcion: el mensaje podria incluir el token en la URL.
             return {
                 "estado_envio": "FALLIDO_SIN_INTERNET",
                 "codigo_http": 503,
@@ -185,7 +195,7 @@ class BotComandos:
         self._hilo = None
 
     # ------------------------------------------------------------------
-    # Respuestas a comandos (logica pura, facil de probar)
+    # Respuestas a comandos
     # ------------------------------------------------------------------
     def procesar_comando(self, texto):
         partes = texto.strip().split(maxsplit=1)
@@ -195,6 +205,12 @@ class BotComandos:
             "/start": lambda: AYUDA,
             "/ayuda": lambda: AYUDA,
             "/estado": self._estado,
+            "/nodos": self._nodos,
+            "/umbrales": self._ver_umbrales,
+            "/umbral": lambda: self._cambiar_umbral(argumento),
+            "/set_umbral": lambda: self._cambiar_umbral(argumento),
+            "/intervalo": lambda: self._cambiar_intervalo(argumento),
+            "/mitigar": lambda: self._mitigar(argumento),
             "/incidencias": self._incidencias,
             "/contadores": self._contadores,
             "/alertas": self._alertas,
@@ -233,10 +249,12 @@ class BotComandos:
                 )
             except Exception:
                 linea_recursos = ""
+        ip_lan = self.info_servidor.get("ip_lan", "")
+        destino = f"{ip_lan}:{self.info_servidor.get('puerto', '?')}" if ip_lan else f"puerto {self.info_servidor.get('puerto', '?')}"
         return (
             "SERVIDOR: ACTIVO\n"
             "Uptime: %s\n"
-            "Escucha: puerto %s (%s)\n"
+            "Escucha: %s (%s)\n"
             "%s"
             "Incidencias: %d abiertas, %d en proceso, %d resueltas\n"
             "Peticiones: %d (2xx: %d, 4xx: %d, 5xx: %d)\n"
@@ -244,15 +262,134 @@ class BotComandos:
             "Hora: %s"
             % (
                 _formatear_uptime(time.time() - self.inicio),
-                self.info_servidor.get("puerto", "?"),
+                destino,
                 self.info_servidor.get("tls", "HTTPS/TLS"),
                 linea_recursos,
-                e["abierta"], e["en_proceso"], e["resuelta"],
-                c["total"], fam.get("2xx", 0), fam.get("4xx", 0), fam.get("5xx", 0),
+                e["abierta"],
+                e["en_proceso"],
+                e["resuelta"],
+                c["total"],
+                fam.get("2xx", 0),
+                fam.get("4xx", 0),
+                fam.get("5xx", 0),
                 rechazos,
                 datetime.now().astimezone().isoformat(timespec="seconds"),
             )
         )
+
+    def _nodos(self):
+        nodos = self.almacen.listar_nodos()
+        if not nodos:
+            return "Aun no hay clientes registrados en la red."
+        lineas = ["Nodos vinculados en la LAN (%d):" % len(nodos)]
+        for n in nodos:
+            est = "EN LINEA" if n["en_linea"] else f"SIN SENAL ({n['segundos_sin_reporte']}s)"
+            if n["estado_admin"] == "mantenimiento":
+                est = "MANTENIMIENTO"
+            mac_txt = f" MAC {n['mac']}" if n.get("mac") else ""
+            usr_txt = f" ({n['usuario']})" if n.get("usuario") else ""
+            lineas.append(
+                "- %s%s [%s] | IP %s%s -> %s | CPU %.1f%% RAM %.1f%%"
+                % (
+                    n["nombre"],
+                    usr_txt,
+                    n["rol"],
+                    n["ip"],
+                    mac_txt,
+                    est,
+                    n["cpu_porcentaje"],
+                    n["ram_porcentaje"],
+                )
+            )
+        return "\n".join(lineas)
+
+    def _ver_umbrales(self):
+        u = self.almacen.obtener_umbrales()
+        return (
+            "Umbrales dinamicos activos (3 niveles):\n"
+            "CPU   -> N1: %(c1)g%% | N2: %(c2)g%% | N3: %(c3)g%%\n"
+            "RAM   -> N1: %(r1)g%% | N2: %(r2)g%% | N3: %(r3)g%%\n"
+            "Disco -> N1: %(d1)g%% | N2: %(d2)g%% | N3: %(d3)g%%\n"
+            "Intervalo monitor: %(int)ds | Acumulacion abiertas: %(ab)d\n"
+            "Ultima modificacion: %(por)s (%(en)s)"
+            % {
+                "c1": u["cpu"]["nivel_1"], "c2": u["cpu"]["nivel_2"], "c3": u["cpu"]["nivel_3"],
+                "r1": u["ram"]["nivel_1"], "r2": u["ram"]["nivel_2"], "r3": u["ram"]["nivel_3"],
+                "d1": u["disco"]["nivel_1"], "d2": u["disco"]["nivel_2"], "d3": u["disco"]["nivel_3"],
+                "int": u["intervalo_segundos"],
+                "ab": u["umbral_abiertas"],
+                "por": u.get("actualizado_por", "sistema"),
+                "en": u.get("actualizado_en", "-"),
+            }
+        )
+
+    def _cambiar_umbral(self, argumento):
+        tokens = argumento.strip().split()
+        if len(tokens) not in (2, 4):
+            return (
+                "Uso: /umbral <cpu|ram|disco> <nivel1> <nivel2> <nivel3>\n"
+                "Ejemplo: /umbral cpu 60 80 98\n"
+                "Ejemplo RAM: /umbral ram 65 80 98"
+            )
+        recurso = tokens[0].lower()
+        if recurso not in ("cpu", "ram", "disco"):
+            return "Recurso invalido. Usa: cpu, ram o disco."
+        try:
+            if len(tokens) == 4:
+                cambios = {
+                    recurso: {
+                        "nivel_1": float(tokens[1]),
+                        "nivel_2": float(tokens[2]),
+                        "nivel_3": float(tokens[3]),
+                    }
+                }
+            else:
+                # Atajo de un valor: ajusta nivel_2 (prioritario) escalando N1 y N3
+                n2 = float(tokens[1])
+                n1 = max(10.0, round(n2 - 15.0, 1))
+                n3 = min(99.0, max(round(n2 + 12.0, 1), 95.0))
+                cambios = {recurso: {"nivel_1": n1, "nivel_2": n2, "nivel_3": n3}}
+            nuevos = self.almacen.actualizar_umbrales(cambios, origen="bot-telegram")
+        except ValueError as exc:
+            return f"No se pudo actualizar: {exc}"
+        r = nuevos[recurso]
+        return (
+            f"Umbral de {recurso.upper()} actualizado en vivo:\n"
+            f"Nivel 1 (preventivo): {r['nivel_1']:g}%\n"
+            f"Nivel 2 (prioritario): {r['nivel_2']:g}%\n"
+            f"Nivel 3 (emergencia): {r['nivel_3']:g}%"
+        )
+
+    def _cambiar_intervalo(self, argumento):
+        partes = argumento.strip().split()
+        if not partes:
+            return "Uso: /intervalo <segundos> (ej. /intervalo 10)"
+        try:
+            nuevos = self.almacen.actualizar_umbrales(
+                {"intervalo_segundos": int(partes[0])}, origen="bot-telegram"
+            )
+        except ValueError as exc:
+            return f"Intervalo invalido: {exc}"
+        return f"Intervalo de monitoreo actualizado a {nuevos['intervalo_segundos']} segundos."
+
+    def _mitigar(self, argumento):
+        arg = argumento.strip()
+        mitigar_fn = self.info_servidor.get("mitigar_servidor")
+        if arg.isdigit():
+            if callable(mitigar_fn):
+                res = mitigar_fn(inc_id=int(arg), origen="bot-telegram")
+                return f"Mitigacion aplicada sobre incidencia #{arg}.\n{res['detalle']}"
+            inc = self.almacen.actualizar_estado(int(arg), "en_proceso")
+            return f"Incidencia #{arg} pasada a en_proceso." if inc else "Incidencia no encontrada."
+        if arg and arg != "servidor-central":
+            nodo = self.almacen.administrar_nodo(arg, accion="mitigar", origen="bot-telegram")
+            if nodo is None:
+                return f"Nodo '{arg}' no encontrado. Usa /nodos para ver IDs."
+            return f"Orden de mitigacion enviada al nodo {nodo['nombre']} ({nodo['ip']})."
+        if callable(mitigar_fn):
+            res = mitigar_fn(origen="bot-telegram")
+            return f"Mitigacion ejecutada en servidor.\n{res['detalle']}"
+        return "Mitigacion registrada."
 
     def _incidencias(self):
         e = self._conteo_estados()
@@ -341,10 +478,9 @@ class BotComandos:
                 timeout=10,
             )
         except requests.RequestException:
-            pass  # el administrador puede reintentar el comando
+            pass
 
     def _descartar_pendientes(self):
-        """Ignora mensajes viejos acumulados mientras el servidor estaba apagado."""
         pendientes = self._consultar(-1, 0)
         if pendientes:
             self._offset = pendientes[-1]["update_id"] + 1
@@ -364,14 +500,10 @@ class BotComandos:
         self._enviar(chat_id, self.procesar_comando(texto))
 
     def ciclo_una_vez(self):
-        """Una consulta a getUpdates y procesamiento de lo recibido."""
         for actualizacion in self._consultar(self._offset, self.espera_poll):
             self._offset = actualizacion["update_id"] + 1
             self._procesar_actualizacion(actualizacion)
 
-    # ------------------------------------------------------------------
-    # Hilo en segundo plano
-    # ------------------------------------------------------------------
     def _bucle(self):
         espera_error = 5
         inicializado = False
@@ -388,7 +520,7 @@ class BotComandos:
                     aviso = "Otro proceso usa getUpdates con este mismo token (409)"
                 else:
                     aviso = type(exc).__name__ if not isinstance(exc, ErrorTelegram) else str(exc)
-                if aviso != self.ultimo_error:  # evita llenar la consola
+                if aviso != self.ultimo_error:
                     print("[bot] %s; reintentando en %ds" % (aviso, espera_error), file=sys.stderr)
                 self.ultimo_error = aviso
                 self._detener.wait(espera_error)
@@ -419,7 +551,12 @@ def _cli():
             if resp.status_code == 200 and datos.get("ok"):
                 print("Token valido. Bot: @%s" % datos["result"].get("username"))
                 return 0
-            print("Token rechazado por Telegram (HTTP %d)" % resp.status_code, file=sys.stderr)
+            detalle = datos.get("description", "")
+            print(
+                "Token rechazado por Telegram (HTTP %d)%s"
+                % (resp.status_code, ": " + detalle if detalle else ""),
+                file=sys.stderr,
+            )
             return 1
         if not config.TELEGRAM_CHAT_ID:
             print("Falta TELEGRAM_CHAT_ID en .env", file=sys.stderr)
@@ -429,12 +566,14 @@ def _cli():
             json={"chat_id": config.TELEGRAM_CHAT_ID, "text": "Prueba de la Bitacora de Incidencias (Equipo 01)"},
             timeout=10,
         )
-        if resp.status_code == 200:
+        datos = resp.json()
+        if resp.status_code == 200 and datos.get("ok"):
             print("Mensaje de prueba enviado.")
             return 0
-        print("Telegram respondio HTTP %d: %s" % (resp.status_code, resp.text), file=sys.stderr)
+        detalle = datos.get("description", resp.text)
+        print("Telegram respondio HTTP %d: %s" % (resp.status_code, detalle), file=sys.stderr)
         return 1
-    except requests.RequestException as exc:
+    except (requests.RequestException, ValueError) as exc:
         print("No se pudo contactar a Telegram (%s)" % type(exc).__name__, file=sys.stderr)
         return 1
 

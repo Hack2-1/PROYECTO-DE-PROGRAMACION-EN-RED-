@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="840" viewBox="0 0 1600 840">
+  <defs>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#18529D"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0F766E"/>
+    </marker>
+    <filter id="softShadow" x="-8%" y="-8%" width="116%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <rect width="1600" height="840" fill="#FFFFFF"/>
+  <rect x="18" y="18" width="1564" height="804" rx="12" fill="#FAFCFF" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <text x="800" y="58" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="25" font-weight="bold" fill="#0F172A">
+    Diagrama de Flujo de Datos — Nivel 0 (DFD de Contexto)
+  </text>
+  <text x="800" y="86" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="15" fill="#475569">
+    Equipo 01 · Notación estructurada: Entidades externas (rectángulos), Proceso único 0 (círculo) y flujos de datos etiquetados
+  </text>
+
+  <!-- Entidad 1: Agente LAN -->
+  <g filter="url(#softShadow)">
+    <rect x="44" y="175" width="296" height="132" rx="4" fill="#EFF6FF" stroke="#18529D" stroke-width="2.5"/>
+    <text x="192" y="216" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#1E3A8A">
+      Agente de monitoreo LAN
+    </text>
+    <text x="192" y="242" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="14" fill="#334155">
+      Terminales de la MiPyME
+    </text>
+    <text x="192" y="265" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="13" fill="#18529D">
+      (agente_puertos.py · F6)
+    </text>
+    <text x="192" y="288" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#64748B">
+      Sockets TCP + Sondeo CPU/RAM
+    </text>
+  </g>
+
+  <!-- Entidad 2: Administrador / Soporte TI -->
+  <g filter="url(#softShadow)">
+    <rect x="44" y="510" width="296" height="142" rx="4" fill="#F5F3FF" stroke="#5B21B6" stroke-width="2.5"/>
+    <text x="192" y="550" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#4C1D95">
+      Administrador / Soporte TI
+    </text>
+    <text x="192" y="576" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="14" fill="#334155">
+      Encargado o técnico de soporte
+    </text>
+    <text x="192" y="599" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="12.5" fill="#5B21B6">
+      (cliente_admin.py · F9 / Web :40000)
+    </text>
+    <text x="192" y="624" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#64748B">
+      Gestión CRUD, auditoría y pruebas
+    </text>
+  </g>
+
+  <!-- Proceso 0 -->
+  <g filter="url(#softShadow)">
+    <circle cx="835" cy="420" r="156" fill="#ECFEFF" stroke="#0F766E" stroke-width="3.2"/>
+    <line x1="698" y1="344" x2="972" y2="344" stroke="#0F766E" stroke-width="1.8"/>
+    <text x="835" y="320" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="28" font-weight="bold" fill="#0F766E">0</text>
+    <text x="835" y="378" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="18.5" font-weight="bold" fill="#0F172A">
+      Sistema de monitoreo
+    </text>
+    <text x="835" y="403" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="18.5" font-weight="bold" fill="#0F172A">
+      de incidencias en red local
+    </text>
+    <text x="835" y="434" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="14" fill="#0F766E" font-weight="bold">
+      Servidor HTTPS/TLS (:8443)
+    </text>
+    <text x="835" y="458" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13" fill="#334155">
+      Motor SQLite indexado + JSON
+    </text>
+    <text x="835" y="480" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13" fill="#334155">
+      Monitor de recursos cada 30 s
+    </text>
+    <text x="835" y="502" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13" fill="#334155">
+      Funciones integradas F1 – F9
+    </text>
+  </g>
+
+  <!-- Entidad 3: Telegram -->
+  <g filter="url(#softShadow)">
+    <rect x="1264" y="344" width="290" height="152" rx="4" fill="#F0FDF4" stroke="#0F766E" stroke-width="2.5"/>
+    <text x="1409" y="386" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="bold" fill="#115E59">
+      API Bot de Telegram
+    </text>
+    <text x="1409" y="412" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="14" fill="#334155">
+      Servicio externo de mensajería
+    </text>
+    <text x="1409" y="436" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="13" fill="#0F766E">
+      (@monitor_incidentes_bot)
+    </text>
+    <text x="1409" y="460" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#64748B">
+      Alertas Push + Comandos remotos
+    </text>
+    <text x="1409" y="480" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" fill="#64748B">
+      con lista blanca ADMIN_CHAT_IDS
+    </text>
+  </g>
+
+  <!-- Flujos Izquierda Arriba -->
+  <path d="M 340 212 L 698 336" fill="none" stroke="#18529D" stroke-width="2.3" marker-end="url(#arrowBlue)"/>
+  <rect x="378" y="160" width="276" height="44" rx="5" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+  <text x="516" y="179" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1E3A8A">
+    reporte de incidencia (puerto/CPU/RAM)
+  </text>
+  <text x="516" y="196" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11.5" fill="#475569">
+    POST /incidencias (JSON + X-API-Key)
+  </text>
+
+  <path d="M 684 378 L 340 276" fill="none" stroke="#0F766E" stroke-width="2.1" stroke-dasharray="6,4" marker-end="url(#arrowTeal)"/>
+  <rect x="382" y="324" width="242" height="40" rx="5" fill="#FFFFFF" stroke="#CCFBF1" stroke-width="1.2"/>
+  <text x="503" y="342" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#0F766E">
+    confirmación de registro
+  </text>
+  <text x="503" y="357" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11.5" fill="#475569">
+    201 Created JSON / error 4xx
+  </text>
+
+  <!-- Flujos Izquierda Abajo -->
+  <path d="M 340 546 L 686 462" fill="none" stroke="#18529D" stroke-width="2.3" marker-end="url(#arrowBlue)"/>
+  <rect x="366" y="446" width="274" height="44" rx="5" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+  <text x="503" y="464" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1E3A8A">
+    consultas, filtros, cambios de estado y bajas
+  </text>
+  <text x="503" y="482" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11.5" fill="#475569">
+    GET, POST, PATCH, PUT, DELETE (HTTPS)
+  </text>
+
+  <path d="M 704 508 L 340 618" fill="none" stroke="#0F766E" stroke-width="2.3" marker-end="url(#arrowTeal)"/>
+  <rect x="378" y="596" width="284" height="44" rx="5" fill="#FFFFFF" stroke="#CCFBF1" stroke-width="1.2"/>
+  <text x="520" y="614" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#0F766E">
+    listados, detalle, salud TLS, logs y métricas
+  </text>
+  <text x="520" y="632" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11.5" fill="#475569">
+    200 OK JSON / 204 No Content
+  </text>
+
+  <!-- Flujos Derecha (Telegram) -->
+  <path d="M 988 386 L 1264 386" fill="none" stroke="#0F766E" stroke-width="2.5" marker-end="url(#arrowTeal)"/>
+  <rect x="1014" y="316" width="224" height="56" rx="5" fill="#FFFFFF" stroke="#CCFBF1" stroke-width="1.2"/>
+  <text x="1126" y="335" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#0F766E">
+    alerta temprana por umbral
+  </text>
+  <text x="1126" y="351" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12" fill="#334155">
+    y reportes por día / estado
+  </text>
+  <text x="1126" y="366" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11" fill="#475569">
+    HTTPS POST sendMessage
+  </text>
+
+  <path d="M 1264 456 L 988 456" fill="none" stroke="#18529D" stroke-width="2.3" marker-end="url(#arrowBlue)"/>
+  <rect x="1010" y="472" width="232" height="56" rx="5" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+  <text x="1126" y="491" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1E3A8A">
+    comandos remotos de consulta
+  </text>
+  <text x="1126" y="507" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11" fill="#334155">
+    /estado, /incidencias, /dia,
+  </text>
+  <text x="1126" y="521" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="11" fill="#475569">
+    /contadores, /alertas (getUpdates)
+  </text>
+
+  <!-- Leyenda -->
+  <rect x="165" y="732" width="1270" height="60" rx="8" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.2"/>
+  <rect x="200" y="750" width="38" height="24" fill="#EFF6FF" stroke="#18529D" stroke-width="2"/>
+  <text x="248" y="767" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13.5" fill="#1E293B">Entidad externa</text>
+
+  <circle cx="445" cy="762" r="14" fill="#ECFEFF" stroke="#0F766E" stroke-width="2.2"/>
+  <text x="445" y="767" text-anchor="middle" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="bold" fill="#0F766E">0</text>
+  <text x="469" y="767" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13.5" fill="#1E293B">Proceso único (sistema completo)</text>
+
+  <line x1="745" y1="762" x2="798" y2="762" stroke="#18529D" stroke-width="2.3" marker-end="url(#arrowBlue)"/>
+  <text x="810" y="767" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13.5" fill="#1E293B">Flujo de entrada al sistema</text>
+
+  <line x1="1045" y1="762" x2="1098" y2="762" stroke="#0F766E" stroke-width="2.3" marker-end="url(#arrowTeal)"/>
+  <text x="1110" y="767" font-family="Calibri, DejaVu Sans, Arial, sans-serif" font-size="13.5" fill="#1E293B">Flujo de salida / notificación HTTPS</text>
+</svg>

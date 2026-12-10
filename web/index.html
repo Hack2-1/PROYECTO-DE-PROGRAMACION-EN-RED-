@@ -3,321 +3,318 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MiPyME "La Esquina" — Tienda Local y Evidencias</title>
+  <title>Abarrotes La Esquina · Caja y Red</title>
   <link rel="stylesheet" href="/estilos.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo">POS</div>
-      <div>
-        <h1>MiPyME "La Esquina"</h1>
-        <p>Portal de la Tienda (:40000) · Conectado por HTTPS/TLS a Bitácora (:8443)</p>
-      </div>
+      <span class="brand-mark">LE</span>
+      <span class="brand-title">La Esquina</span>
+      <span class="sep-v"></span>
+      <nav class="nav-tabs" aria-label="Modulos">
+        <button type="button" class="nav-btn active" data-tab="vista-caja" onclick="irVista('vista-caja')">Caja</button>
+        <button type="button" class="nav-btn" data-tab="vista-red" onclick="irVista('vista-red')">Equipos en Red <span id="badge-nodos" class="count-chip">0</span></button>
+        <button type="button" class="nav-btn" data-tab="vista-bitacora" onclick="irVista('vista-bitacora')">Bitácora y Umbrales <span id="badge-abiertas" class="count-chip">0</span></button>
+      </nav>
     </div>
 
-    <div class="topbar-right">
-      <span id="badge-tls" class="pill offline">Conectando a :8443...</span>
-      <button type="button" class="btn btn-ghost" onclick="cargarTodo()">Actualizar</button>
+    <div class="topbar-status">
+      <span id="badge-usuario" class="user-chip oculto"></span>
+      <span id="indicador-red" class="status-dot offline">Sin conexión</span>
+      <code id="lbl-servidor" class="mono-tag">--</code>
+      <button type="button" class="btn btn-sm" onclick="cargarEstado()">Refrescar</button>
+      <button id="btn-salir" type="button" class="btn btn-sm oculto" onclick="cerrarSesion()">Salir</button>
     </div>
   </header>
 
-  <nav class="tabs" aria-label="Vistas del sistema">
-    <button type="button" class="tab-btn active" data-tab="tab-tienda" onclick="cambiarTab('tab-tienda')">
-      1. Tienda y Punto de Venta
-    </button>
-    <button type="button" class="tab-btn" data-tab="tab-fernanda" onclick="cambiarTab('tab-fernanda')">
-      2. Apartado de Evidencias: Fernanda (F7–F9)
-    </button>
-    <button type="button" class="tab-btn" data-tab="tab-monitor" onclick="cambiarTab('tab-monitor')">
-      3. Monitoreo y Alertas Telegram (F1–F6)
-    </button>
-  </nav>
+  <section id="pantalla-login" class="login-wrap oculto">
+    <form class="panel login-card" onsubmit="iniciarSesion(event)">
+      <h2>Iniciar sesión</h2>
+      <div id="info-hw-cliente" class="hw-box">Detectando IP y MAC...</div>
+      <label class="lbl-form" for="inp-usuario-web">Usuario / Rol</label>
+      <select id="inp-usuario-web" required>
+        <option value="michael">Michael — Admin Central</option>
+        <option value="rodrigo">Rodrigo — Monitoreo (Agente)</option>
+        <option value="fernanda">Fernanda — Soporte y Auditoría</option>
+        <option value="cajero">Cajero — Punto de Venta</option>
+      </select>
+      <label class="lbl-form" for="inp-clave-web">Contraseña</label>
+      <input id="inp-clave-web" type="password" placeholder="Contraseña" autocomplete="current-password" required>
+      <label class="lbl-form" for="inp-alias-web">Nombre del equipo (se asocia a tu MAC)</label>
+      <input id="inp-alias-web" type="text" placeholder="Opcional, ej. Celular de Michael">
+      <button type="submit" class="btn btn-primary btn-block">Entrar</button>
+      <div id="msg-login" class="login-err"></div>
+    </form>
+  </section>
 
-  <main class="container">
-    <!-- ============================================================ -->
-    <!-- VISTA 1: TIENDA / PUNTO DE VENTA (NEGOCIO SEPARADO)          -->
-    <!-- ============================================================ -->
-    <section id="tab-tienda" class="tab-panel active">
-      <div class="kpi-strip">
-        <div class="kpi-card">
-          <span class="kpi-label">Caja activa</span>
-          <strong id="kpi-caja">Caja 1 — Mostrador</strong>
+  <main class="shell">
+    <!-- ==================== 1. CAJA / PUNTO DE VENTA ==================== -->
+    <section id="vista-caja" class="vista active">
+      <div class="stats-row">
+        <div class="stat-box">
+          <span class="stat-lbl">Terminal</span>
+          <select id="sel-caja" class="input-inline" onchange="actualizarCaja()">
+            <option value="Caja 1">Caja 1 — Mostrador</option>
+            <option value="Caja 2">Caja 2 — Bodega</option>
+          </select>
         </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Ventas de la jornada</span>
-          <strong id="kpi-ventas-num">0 tickets</strong>
+        <div class="stat-box">
+          <span class="stat-lbl">Tickets</span>
+          <strong id="kpi-tickets" class="num">0</strong>
         </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Ingresos acumulados</span>
-          <strong id="kpi-ventas-monto">$0.00</strong>
+        <div class="stat-box">
+          <span class="stat-lbl">Corte actual</span>
+          <strong id="kpi-corte" class="num">$0.00</strong>
         </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Protección en red</span>
-          <strong id="kpi-proteccion">Verificando...</strong>
+        <div class="stat-box">
+          <span class="stat-lbl">Canal TLS</span>
+          <strong id="kpi-tls" class="num">--</strong>
         </div>
       </div>
 
-      <div class="pos-layout">
-        <div class="card">
-          <div class="card-head">
-            <h2>Catálogo de Productos</h2>
-            <span class="muted">Selecciona productos para cobrar en mostrador</span>
+      <div class="pos-split">
+        <div class="panel">
+          <div class="panel-bar">
+            <h2>Productos</h2>
+            <input id="buscar-prod" type="search" class="input-sm" placeholder="Filtrar producto..." oninput="renderCatalogo()">
           </div>
-          <div id="catalogo-grid" class="product-grid"></div>
+          <div id="grid-productos" class="prod-grid"></div>
         </div>
 
-        <aside class="card ticket-card">
-          <div class="card-head">
-            <h2>Ticket de Venta</h2>
-            <select id="selector-caja" onchange="cambiarCaja()">
-              <option value="Caja 1 — Mostrador (192.168.1.21)">Caja 1 — Mostrador</option>
-              <option value="Caja 2 — Inventario (192.168.1.22)">Caja 2 — Inventario</option>
-            </select>
+        <aside class="panel ticket-panel">
+          <div class="panel-bar">
+            <h2>Cuenta</h2>
+            <button type="button" class="btn-link" onclick="limpiarCuenta()">Vaciar</button>
           </div>
 
-          <div id="carrito-lista" class="cart-list">
-            <p class="muted empty-msg">El ticket está vacío. Agrega productos del catálogo.</p>
+          <div id="lista-cuenta" class="cuenta-items"></div>
+
+          <div class="totales">
+            <div class="fila-tot"><span>Subtotal</span><span id="tot-sub" class="num">$0.00</span></div>
+            <div class="fila-tot"><span>IVA 16%</span><span id="tot-iva" class="num">$0.00</span></div>
+            <div class="fila-tot grande"><span>Total</span><span id="tot-final" class="num">$0.00</span></div>
           </div>
 
-          <div class="cart-totals">
-            <div class="line"><span>Subtotal</span><span id="ticket-subtotal">$0.00</span></div>
-            <div class="line"><span>IVA (16%)</span><span id="ticket-iva">$0.00</span></div>
-            <div class="line total"><span>Total</span><span id="ticket-total">$0.00</span></div>
-          </div>
+          <button type="button" class="btn btn-primary btn-block" onclick="cobrarCuenta()">Cobrar</button>
+          <div id="aviso-caja" class="aviso-inline"></div>
 
-          <div class="actions-col">
-            <button type="button" class="btn btn-primary" onclick="cobrarVenta()">Cobrar venta</button>
-            <button type="button" class="btn btn-ghost" onclick="vaciarCarrito()">Limpiar ticket</button>
-          </div>
-          <p id="msg-pos" class="feedback"></p>
-
-          <hr class="sep">
-          <div class="incident-box">
-            <h3>Incidente físico en mostrador</h3>
-            <p class="muted">Reporta fallos locales (corte eléctrico, terminal bancaria, USB desconocido) hacia la bitácora central.</p>
-            <div class="row">
-              <input id="tienda-incidente-txt" type="text" placeholder="Ej. Falla en terminal bancaria Caja 1">
-              <button type="button" class="btn btn-danger" onclick="reportarDesdeTienda()">Reportar</button>
+          <div class="reporte-rapido">
+            <label for="txt-falla-caja">Falla en caja</label>
+            <div class="inline-form">
+              <input id="txt-falla-caja" type="text" placeholder="Ej. Lector o terminal sin red">
+              <button type="button" class="btn btn-danger" onclick="enviarFallaCaja()">Reportar</button>
             </div>
           </div>
         </aside>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2>Últimos Tickets Cobrados</h2>
-          <span class="muted">Operación comercial local (sin mezclar registros técnicos)</span>
+      <div class="panel">
+        <div class="panel-bar">
+          <h2>Ventas del turno</h2>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Folio</th><th>Hora</th><th>Caja</th><th>Artículos</th><th>Total</th></tr>
-            </thead>
-            <tbody id="tabla-ventas">
-              <tr><td colspan="5" class="muted">Aún no hay ventas cobradas en esta sesión.</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <table class="tabla">
+          <thead>
+            <tr><th>Folio</th><th>Hora</th><th>Caja</th><th>Detalle</th><th class="num-col">Total</th></tr>
+          </thead>
+          <tbody id="tbody-ventas">
+            <tr><td colspan="5" class="vacio">Sin ventas registradas.</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <!-- ============================================================ -->
-    <!-- VISTA 2: APARTADO DE EVIDENCIAS DE FERNANDA (F7, F8 y F9)    -->
-    <!-- ============================================================ -->
-    <section id="tab-fernanda" class="tab-panel">
-      <div class="banner-fernanda">
+    <!-- ==================== 2. EQUIPOS EN RED (ROUTER LAN) ==================== -->
+    <section id="vista-red" class="vista">
+      <div class="panel conexion-bar">
         <div>
-          <span class="badge-purple">FERNANDA · F7, F8 y F9</span>
-          <h2>Apartado de Evidencias — Gestión REST, Auditoría y Pruebas de Concurrencia</h2>
-          <p>Todas las acciones consumen el servidor HTTPS (:8443) mediante <code>ClienteAPI</code> (<code>cliente_admin.py</code>).</p>
+          <span class="stat-lbl">Servidor en Router</span>
+          <code id="cmd-url-lan" class="mono-highlight">https://--:8443</code>
         </div>
-        <div class="evidencia-counter">
-          <span class="muted">Pruebas ejecutadas</span>
-          <strong id="contador-evidencias">0</strong>
+        <div class="conexion-cmds">
+          <div><span class="tag-rol">Rodrigo</span> <code id="cmd-rodrigo">python3 agente_puertos.py --url ...</code></div>
+          <div><span class="tag-rol">Fernanda</span> <code id="cmd-fernanda">python3 cliente_admin.py --url ...</code></div>
         </div>
+        <button type="button" class="btn btn-sm" onclick="toggleAltaNodo()">+ Vincular equipo manual</button>
       </div>
 
-      <!-- BLOQUE F9 -->
-      <div class="grid-3">
-        <div class="card card-purple">
-          <div class="card-head">
-            <h3><span class="tag-fn">F9</span> Concurrencia y Tolerancia TLS</h3>
-          </div>
-          <p class="muted">Rutinas oficiales de estrés y recuperación de <code>cliente_admin.py</code>.</p>
-          <div class="actions-col">
-            <button type="button" class="btn btn-purple" onclick="probarConcurrencia()">
-              Ejecutar 3 hilos HTTPS simultáneos
-            </button>
-            <button type="button" class="btn btn-warn" onclick="probarTolerancia()">
-              Simular desconexión abrupta TLS
-            </button>
-          </div>
-          <div id="resultado-f9" class="result-box muted">Sin pruebas ejecutadas aún.</div>
-        </div>
+      <form id="form-nodo-manual" class="panel form-inline-panel oculto" onsubmit="registrarNodoManual(event)">
+        <input id="nod-id" type="text" placeholder="ID (ej. laptop-rodrigo)" required>
+        <input id="nod-nombre" type="text" placeholder="Nombre (ej. Laptop Rodrigo)" required>
+        <select id="nod-rol">
+          <option value="agente">agente</option>
+          <option value="admin">admin</option>
+          <option value="caja">caja</option>
+        </select>
+        <input id="nod-ip" type="text" placeholder="IP en router (ej. 192.168.1.34)" required>
+        <button type="submit" class="btn btn-primary">Vincular</button>
+      </form>
 
-        <div class="card card-purple">
-          <div class="card-head">
-            <h3><span class="tag-fn">F9 / F4</span> Registrar Incidencia (POST)</h3>
-          </div>
-          <form class="form-stack" onsubmit="crearIncidencia(event)">
-            <select id="nuevo-tipo">
-              <option value="alerta">alerta (registro estándar)</option>
-              <option value="vulnerabilidad">vulnerabilidad (puerto / servicio)</option>
-              <option value="incidente">incidente (crítico -> dispara Telegram)</option>
-            </select>
-            <input id="nuevo-desc" type="text" placeholder="Descripción de prueba (ej. Puerto 23 abierto)" required>
-            <button type="submit" class="btn btn-blue">Enviar POST /incidencias</button>
-          </form>
+      <div class="panel">
+        <div class="panel-bar">
+          <h2>Computadoras vinculadas</h2>
+          <span id="resumen-nodos" class="texto-sec">0 equipos</span>
         </div>
+        <div id="contenedor-nodos" class="nodos-grid"></div>
+      </div>
+    </section>
 
-        <div class="card card-purple">
-          <div class="card-head">
-            <h3><span class="tag-fn">F7</span> Reemplazo Completo (PUT)</h3>
-          </div>
-          <form class="form-stack" onsubmit="reemplazarIncidencia(event)">
-            <div class="row">
-              <input id="put-id" type="number" min="1" placeholder="ID" required style="width:90px">
-              <input id="put-tipo" type="text" value="alerta" placeholder="Tipo" required style="flex:1">
+    <!-- ==================== 3. BITACORA, UMBRALES Y PRUEBAS ==================== -->
+    <section id="vista-bitacora" class="vista">
+      <div class="split-2-top">
+        <!-- Editor en vivo de los 3 niveles de umbrales -->
+        <form class="panel" onsubmit="guardarUmbrales(event)">
+          <div class="panel-bar">
+            <h2>Umbrales en vivo (%)</h2>
+            <div class="inline-actions">
+              <span id="msg-umbrales" class="texto-sec"></span>
+              <button type="submit" class="btn btn-primary btn-sm">Guardar cambios</button>
             </div>
-            <input id="put-desc" type="text" placeholder="Nueva descripción (reinicia estado a abierta)" required>
-            <button type="submit" class="btn btn-purple">Ejecutar PUT /incidencias/&lt;id&gt;</button>
+          </div>
+          <table class="tabla tabla-compacta">
+            <thead>
+              <tr>
+                <th>Recurso</th>
+                <th>Nivel 1 (Preventivo)</th>
+                <th>Nivel 2 (Alerta 80%)</th>
+                <th>Nivel 3 (Crítico)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>CPU</strong></td>
+                <td><input id="u-cpu-1" type="number" step="0.5" min="1" max="97" class="num-input" required></td>
+                <td><input id="u-cpu-2" type="number" step="0.5" min="2" max="98" class="num-input" required></td>
+                <td><input id="u-cpu-3" type="number" step="0.5" min="3" max="100" class="num-input" required></td>
+              </tr>
+              <tr>
+                <td><strong>RAM</strong></td>
+                <td><input id="u-ram-1" type="number" step="0.5" min="1" max="97" class="num-input" required></td>
+                <td><input id="u-ram-2" type="number" step="0.5" min="2" max="98" class="num-input" required></td>
+                <td><input id="u-ram-3" type="number" step="0.5" min="3" max="100" class="num-input" required></td>
+              </tr>
+              <tr>
+                <td><strong>Disco</strong></td>
+                <td><input id="u-dis-1" type="number" step="0.5" min="1" max="97" class="num-input" required></td>
+                <td><input id="u-dis-2" type="number" step="0.5" min="2" max="98" class="num-input" required></td>
+                <td><input id="u-dis-3" type="number" step="0.5" min="3" max="100" class="num-input" required></td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="umbrales-extra">
+            <label>Intervalo (s) <input id="u-intervalo" type="number" min="2" max="3600" class="num-input-sm" required></label>
+            <label>Acumulación abiertas <input id="u-abiertas" type="number" min="1" max="50" class="num-input-sm" required></label>
+            <span id="u-meta" class="texto-sec"></span>
+          </div>
+        </form>
+
+        <!-- Disparadores directos de prueba y alta manual -->
+        <div class="panel">
+          <div class="panel-bar">
+            <h2>Pruebas y registro</h2>
+            <button type="button" class="btn btn-sm btn-warn" onclick="mitigarGlobal()">Mitigar servidor</button>
+          </div>
+          <div class="botones-prueba">
+            <button type="button" class="btn btn-sm" onclick="simularNivel(1)">Probar N1 (CPU 62% / RAM 66%)</button>
+            <button type="button" class="btn btn-sm btn-amber" onclick="simularRecurso('cpu', 80)">Probar CPU 80% (N2)</button>
+            <button type="button" class="btn btn-sm btn-amber" onclick="simularRecurso('ram', 80)">Probar RAM 80% (N2)</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="simularEmergencia98()">Emergencia 98.5% (N3)</button>
+            <button type="button" class="btn btn-sm" onclick="probarPuerto()">Puerto TCP 2323</button>
+            <button type="button" class="btn btn-sm" onclick="probarSinTls()">Intento sin TLS</button>
+            <button type="button" class="btn btn-sm" onclick="probarConcurrencia()">3 Hilos HTTPS</button>
+            <button type="button" class="btn btn-sm" onclick="probarTolerancia()">Corte TLS</button>
+          </div>
+          <div id="salida-prueba" class="barra-resultado">Listo.</div>
+
+          <form class="alta-manual" onsubmit="crearIncidenciaManual(event)">
+            <select id="alta-tipo">
+              <option value="alerta">alerta (N1)</option>
+              <option value="alerta_nivel2">alerta_nivel2 (N2)</option>
+              <option value="vulnerabilidad">vulnerabilidad</option>
+              <option value="incidente">incidente (N3)</option>
+            </select>
+            <input id="alta-desc" type="text" placeholder="Registrar o reemplazar incidencia..." required>
+            <input id="alta-put-id" type="number" min="1" placeholder="ID (PUT opc.)" class="id-opc">
+            <button type="submit" class="btn btn-primary btn-sm">Guardar</button>
           </form>
         </div>
       </div>
 
-      <!-- BLOQUE F7 y F8: TABLA CRUD -->
-      <div class="card">
-        <div class="card-head">
-          <h2><span class="tag-fn">F7 / F8</span> Incidencias en SQLite — PATCH (estado), PUT (cargar) y DELETE (204)</h2>
-          <div class="row">
-            <select id="filtro-estado" onchange="renderizarIncidencias()">
+      <!-- Tabla principal de incidencias -->
+      <div class="panel">
+        <div class="panel-bar">
+          <h2>Incidencias</h2>
+          <div class="inline-actions">
+            <select id="filtro-estado" class="input-sm" onchange="renderIncidencias()">
               <option value="">Todos los estados</option>
               <option value="abierta">abierta</option>
               <option value="en_proceso">en_proceso</option>
               <option value="resuelta">resuelta</option>
             </select>
+            <select id="filtro-tipo" class="input-sm" onchange="renderIncidencias()">
+              <option value="">Todos los tipos</option>
+              <option value="alerta">alerta</option>
+              <option value="alerta_nivel2">alerta_nivel2</option>
+              <option value="vulnerabilidad">vulnerabilidad</option>
+              <option value="incidente">incidente</option>
+            </select>
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="tabla-scroll">
+          <table class="tabla">
             <thead>
               <tr>
                 <th>ID</th>
                 <th>Hora</th>
+                <th>Origen</th>
                 <th>Tipo</th>
                 <th>Descripción</th>
                 <th>Estado</th>
-                <th>Acciones F7 / F8</th>
+                <th>Acciones</th>
               </tr>
             </thead>
-            <tbody id="tabla-incidencias">
-              <tr><td colspan="6" class="muted">Cargando incidencias...</td></tr>
+            <tbody id="tbody-incidencias">
+              <tr><td colspan="7" class="vacio">Sin incidencias.</td></tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <!-- BLOQUE F8: AUDITORIA VISUAL (SIN JSON CRUDO) -->
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h3><span class="tag-fn">F8</span> Contadores HTTP (GET /contadores)</h3>
-            <strong id="total-peticiones-badge" class="pill-soft">0 peticiones</strong>
+      <!-- Alertas Telegram + Trafico HTTP -->
+      <div class="split-2">
+        <div class="panel">
+          <div class="panel-bar">
+            <h2>Alertas Telegram</h2>
+            <span id="lbl-total-alertas" class="texto-sec">0</span>
           </div>
-          <div id="panel-contadores" class="metrics-grid"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3><span class="tag-fn">F8</span> Alertas Telegram (GET /alertas)</h3>
-            <strong id="total-alertas-badge" class="pill-soft">0 alertas</strong>
-          </div>
-          <div class="table-wrap">
-            <table>
+          <div class="tabla-scroll">
+            <table class="tabla tabla-compacta">
               <thead>
-                <tr><th>#</th><th>Hora</th><th>Inc.</th><th>Motivo</th><th>Estado</th></tr>
+                <tr><th>#</th><th>Hora</th><th>Folio</th><th>Regla</th><th>Envío</th></tr>
               </thead>
-              <tbody id="tabla-alertas">
-                <tr><td colspan="5" class="muted">Sin alertas registradas.</td></tr>
+              <tbody id="tbody-alertas">
+                <tr><td colspan="5" class="vacio">Sin alertas.</td></tr>
               </tbody>
             </table>
           </div>
         </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3><span class="tag-fn">F8</span> Bitácora de Tráfico y Seguridad (GET /logs — últimos 10)</h3>
+        <div class="panel">
+          <div class="panel-bar">
+            <h2>Tráfico y Seguridad</h2>
+            <span id="lbl-contadores" class="texto-sec">0 peticiones</span>
+          </div>
+          <div class="tabla-scroll">
+            <table class="tabla tabla-compacta">
+              <thead>
+                <tr><th>#</th><th>Hora</th><th>Evento</th><th>Detalle</th><th>Origen</th></tr>
+              </thead>
+              <tbody id="tbody-logs">
+                <tr><td colspan="5" class="vacio">Sin registros.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>#</th><th>Hora</th><th>Tipo / Método</th><th>Ruta o Detalle</th><th>Código</th><th>Origen</th></tr>
-            </thead>
-            <tbody id="tabla-logs">
-              <tr><td colspan="6" class="muted">Sin registros aún.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- BITACORA DE EVIDENCIAS EJECUTADAS -->
-      <div class="card">
-        <div class="card-head">
-          <h3>Historial de Evidencias Levantadas en esta Sesión</h3>
-          <button type="button" class="btn btn-ghost" onclick="limpiarBitacora()">Limpiar historial</button>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Hora</th><th>Función</th><th>Operación</th><th>HTTP</th><th>Resultado</th></tr>
-            </thead>
-            <tbody id="tabla-evidencias">
-              <tr><td colspan="5" class="muted">Ejecuta cualquier acción de F7, F8 o F9 para registrar la evidencia aquí.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================================================ -->
-    <!-- VISTA 3: MONITOREO DE SERVIDOR Y SIMULADOR TELEGRAM (F1–F6)  -->
-    <!-- ============================================================ -->
-    <section id="tab-monitor" class="tab-panel">
-      <div class="grid-3">
-        <div class="card">
-          <span class="kpi-label">Uso de CPU (umbral 85%)</span>
-          <div class="meter-row"><strong id="lbl-cpu">0%</strong></div>
-          <div class="meter"><div id="bar-cpu" class="meter-fill" style="width:0%"></div></div>
-          <p class="muted" style="margin-top:8px;">Monitoreado automáticamente cada 30 s en el servidor.</p>
-        </div>
-        <div class="card">
-          <span class="kpi-label">Memoria RAM (umbral 85%)</span>
-          <div class="meter-row"><strong id="lbl-ram">0%</strong><span id="lbl-ram-mb" class="muted"></span></div>
-          <div class="meter"><div id="bar-ram" class="meter-fill" style="width:0%"></div></div>
-          <p class="muted" style="margin-top:8px;">Lectura en vivo desde <code>/proc/meminfo</code>.</p>
-        </div>
-        <div class="card">
-          <span class="kpi-label">Almacenamiento (umbral 90%)</span>
-          <div class="meter-row"><strong id="lbl-disco">0%</strong></div>
-          <div class="meter"><div id="bar-disco" class="meter-fill" style="width:0%"></div></div>
-          <p id="lbl-tls-info" class="muted" style="margin-top:8px;">Canal TLS: --</p>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>Simulador Rápido de Alertas hacia Telegram (@monitor_incidentes_bot)</h2>
-          <span class="muted">Genera evidencia en <code>bitacora.db</code> y envía notificación real al celular</span>
-        </div>
-        <div class="row">
-          <button type="button" class="btn btn-danger" onclick="simularEscenario('cpu')">Simular Pico CPU 96%</button>
-          <button type="button" class="btn btn-warn" onclick="simularEscenario('ram')">Simular RAM 93.5%</button>
-          <button type="button" class="btn btn-purple" onclick="simularIntrusoTls()">Simular Intrusión sin TLS</button>
-          <button type="button" class="btn btn-blue" onclick="simularEscenario('acumulacion')">Simular 3 Abiertas (Acumulación)</button>
-        </div>
-        <p id="msg-monitor" class="feedback"></p>
       </div>
     </section>
   </main>

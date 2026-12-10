@@ -1,8 +1,8 @@
-"""Manejador HTTP base del sistema de bitacora de incidencias.
+"""Manejador HTTP del sistema de bitacora de incidencias en red local.
 
-Contiene las utilidades compartidas, GET /salud, la auditoria automatica
-(logs y contadores) y el enrutamiento. Cada integrante implementa SOLO sus
-zonas marcadas (ver docs/GUIA_EQUIPO_GIT.md).
+Contiene utilidades compartidas, GET /salud, administracion dinamica de umbrales
+(/umbrales), gestion de clientes conectados en la LAN (/nodos y /mitigar),
+y las zonas de Rodrigo Garcia (F4, F5) y Fernanda (F7, F8).
 """
 
 import json
@@ -18,8 +18,8 @@ TAMANO_MAXIMO_CUERPO = 1024 * 1024  # 1 MiB
 
 
 class ManejadorBitacora(BaseHTTPRequestHandler):
-    server_version = "BitacoraEquipo01/1.0"
-    timeout = 30  # evita hilos colgados por clientes que no envian datos
+    server_version = "BitacoraEquipo01/2.0"
+    timeout = 30
 
     # ------------------------------------------------------------------
     # Acceso a colaboradores (inyectados por servidor_bitacora.py)
@@ -34,7 +34,6 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
     # Utilidades compartidas
     # ------------------------------------------------------------------
     def _ruta_y_query(self):
-        """Devuelve (ruta_normalizada, query_dict) sin barra final."""
         partes = urlparse(self.path)
         ruta = partes.path or "/"
         if len(ruta) > 1:
@@ -42,7 +41,6 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         return ruta, parse_qs(partes.query)
 
     def _leer_json_cuerpo(self):
-        """Devuelve (datos, None) o (None, (codigo, mensaje)). Solo objetos JSON."""
         longitud_txt = self.headers.get("Content-Length")
         if longitud_txt is None:
             return None, (400, "Se requiere cuerpo JSON (falta Content-Length)")
@@ -64,7 +62,6 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         return datos, None
 
     def _extraer_id_incidencia(self, ruta):
-        """Devuelve (id, None) o (None, (400, mensaje)) para /incidencias/<id>."""
         coincidencia = re.fullmatch(r"/incidencias/([^/]+)", ruta)
         if not coincidencia:
             return None, (400, "Ruta de incidencia invalida")
@@ -72,6 +69,10 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[0-9]+", texto) or int(texto) <= 0:
             return None, (400, "El ID debe ser un entero positivo")
         return int(texto), None
+
+    def _extraer_id_nodo(self, ruta):
+        coincidencia = re.fullmatch(r"/nodos/([a-zA-Z0-9._-]+)", ruta)
+        return coincidencia.group(1) if coincidencia else None
 
     def _registrar_peticion(self, codigo):
         almacen = self._obtener_almacen()
@@ -85,7 +86,7 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
                 codigo,
                 self.client_address[0] if self.client_address else "-",
             )
-        except Exception:  # la auditoria nunca debe romper la respuesta
+        except Exception:
             traceback.print_exc(file=sys.stderr)
 
     def _enviar_json(self, codigo, payload):
@@ -107,11 +108,9 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _enviar_error_json(self, error):
-        """Atajo para el par (codigo, mensaje) que devuelven los helpers."""
         self._enviar_json(error[0], {"error": error[1]})
 
     def _verificar_api_key(self):
-        """Valida la cabecera X-API-Key cuando config.API_KEYS tiene claves activas."""
         api_keys = getattr(self.server, "api_keys", None)
         if not api_keys:
             return True
@@ -143,7 +142,7 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         self._respuesta_enviada = False
         try:
             super().handle_one_request()
-        except OSError as exc:  # BrokenPipe, ConnectionReset, timeout, SSL...
+        except OSError as exc:
             self.close_connection = True
             almacen = self._obtener_almacen()
             if almacen is not None:
@@ -168,12 +167,16 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         )
 
     # ------------------------------------------------------------------
-    # Enrutamiento
+    # Enrutamiento principal
     # ------------------------------------------------------------------
     def do_GET(self):
         ruta, _ = self._ruta_y_query()
         if ruta == "/salud":
             self.manejar_salud()
+        elif ruta == "/umbrales":
+            self.manejar_get_umbrales()
+        elif ruta == "/nodos":
+            self.manejar_get_nodos()
         elif ruta == "/incidencias" or ruta.startswith("/incidencias/"):
             self.manejar_get_incidencias()
         elif ruta in ("/logs", "/contadores", "/alertas"):
@@ -184,8 +187,11 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
     def manejar_salud(self):
         conexion = self.connection
         cifrado = conexion.cipher() if isinstance(conexion, ssl.SSLSocket) else None
+        almacen = self._obtener_almacen()
         payload = {
             "estado": "ok",
+            "ip_lan": getattr(self.server, "ip_lan", "127.0.0.1"),
+            "puerto": self.server.server_address[1],
             "tls": isinstance(conexion, ssl.SSLSocket),
             "version_tls": conexion.version() if cifrado else None,
             "cifrado": cifrado[0] if cifrado else None,
@@ -197,19 +203,143 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
                 payload["recursos"] = obtener_metricas(intervalo_cpu=0.05)
             except Exception:
                 pass
+        if almacen is not None:
+            payload["umbrales"] = almacen.obtener_umbrales()
         self._enviar_json(200, payload)
 
-    def _no_implementado(self, funcion, responsable):
+    def manejar_get_umbrales(self):
+        if not self._verificar_api_key():
+            return
+        self._enviar_json(200, self._obtener_almacen().obtener_umbrales())
+
+    def manejar_patch_umbrales(self):
+        if not self._verificar_api_key():
+            return
+        datos, error = self._leer_json_cuerpo()
+        if error is not None:
+            self._enviar_error_json(error)
+            return
+        almacen = self._obtener_almacen()
+        origen = datos.get("origen") or (self.client_address[0] if self.client_address else "api")
+        try:
+            nuevos = almacen.actualizar_umbrales(datos, origen=origen)
+        except ValueError as exc:
+            self._enviar_json(400, {"error": str(exc)})
+            return
+        notificador = self._obtener_notificador()
+        if notificador is not None:
+            notificador.umbral = nuevos["umbral_abiertas"]
+        self._enviar_json(200, nuevos)
+
+    def manejar_get_nodos(self):
+        if not self._verificar_api_key():
+            return
+        self._enviar_json(200, self._obtener_almacen().listar_nodos())
+
+    def manejar_latido_nodo(self):
+        if not self._verificar_api_key():
+            return
+        datos, error = self._leer_json_cuerpo()
+        if error is not None:
+            self._enviar_error_json(error)
+            return
+        ip_cliente = self.client_address[0] if self.client_address else "127.0.0.1"
+        try:
+            nodo, accion, umbrales = self._obtener_almacen().registrar_latido_nodo(
+                datos, ip_remota=ip_cliente, consumir_accion=True
+            )
+        except ValueError as exc:
+            self._enviar_json(400, {"error": str(exc)})
+            return
         self._enviar_json(
-            501, {"error": "No implementado", "funcion": funcion, "responsable": responsable}
+            200,
+            {
+                "nodo": nodo,
+                "accion_pendiente": accion,
+                "umbrales": umbrales,
+            },
         )
 
-   # ==================================================================
+    def manejar_patch_nodo(self, nodo_id):
+        if not self._verificar_api_key():
+            return
+        datos, error = self._leer_json_cuerpo()
+        if error is not None:
+            self._enviar_error_json(error)
+            return
+        almacen = self._obtener_almacen()
+        origen = self.client_address[0] if self.client_address else "admin"
+        if nodo_id == "servidor-central" and datos.get("accion") == "mitigar":
+            mitigar_fn = getattr(self.server, "mitigar_servidor", None)
+            if callable(mitigar_fn):
+                res = mitigar_fn(origen=origen)
+                nodos = {n["nodo_id"]: n for n in almacen.listar_nodos()}
+                self._enviar_json(200, {"nodo": nodos.get("servidor-central"), "mitigacion": res})
+                return
+        try:
+            actualizado = almacen.administrar_nodo(
+                nodo_id,
+                estado_admin=datos.get("estado_admin"),
+                accion=datos.get("accion"),
+                diagnostico=datos.get("diagnostico"),
+                nombre=datos.get("nombre"),
+                usuario=datos.get("usuario"),
+                origen=origen,
+            )
+        except ValueError as exc:
+            self._enviar_json(400, {"error": str(exc)})
+            return
+        if actualizado is None:
+            self._enviar_json(404, {"error": "Nodo no encontrado"})
+            return
+        self._enviar_json(200, actualizado)
+
+    def manejar_mitigar(self):
+        if not self._verificar_api_key():
+            return
+        datos, error = self._leer_json_cuerpo()
+        if error is not None:
+            datos = {}
+        incidencia_id = datos.get("incidencia_id")
+        nodo_id = datos.get("nodo_id")
+        origen = self.client_address[0] if self.client_address else "admin"
+        almacen = self._obtener_almacen()
+
+        if nodo_id and nodo_id != "servidor-central":
+            nodo = almacen.administrar_nodo(nodo_id, accion="mitigar", origen=origen)
+            if nodo is None:
+                self._enviar_json(404, {"error": "Nodo no encontrado"})
+                return
+            if incidencia_id:
+                almacen.actualizar_estado(int(incidencia_id), "en_proceso")
+            self._enviar_json(
+                200,
+                {
+                    "mitigado": True,
+                    "nodo": nodo,
+                    "detalle": f"Orden de mitigacion enviada al nodo {nodo_id}",
+                },
+            )
+            return
+
+        mitigar_fn = getattr(self.server, "mitigar_servidor", None)
+        if callable(mitigar_fn):
+            res = mitigar_fn(inc_id=incidencia_id, origen=origen)
+            self._enviar_json(200, res)
+            return
+        self._enviar_json(200, {"mitigado": True, "detalle": "Mitigacion registrada"})
+
+    # ==================================================================
     # ZONA RODRIGO GARCIA (F4 y F5) - rama feature/registro-consultas-agente
     # ==================================================================
     def do_POST(self):
-        # F4: POST /incidencias (validar, almacen.crear_incidencia, notificador).
         ruta, _ = self._ruta_y_query()
+        if ruta == "/nodos/latido":
+            self.manejar_latido_nodo()
+            return
+        if ruta == "/mitigar":
+            self.manejar_mitigar()
+            return
         if ruta != "/incidencias":
             self._enviar_json(404, {"error": "Ruta no encontrada"})
             return
@@ -223,12 +353,15 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
             return
 
         almacen = self._obtener_almacen()
+        origen_cliente = datos.get("origen") or (
+            self.client_address[0] if self.client_address else None
+        )
         try:
             incidencia, lista = almacen.crear_incidencia(
                 datos.get("tipo"),
                 datos.get("descripcion"),
                 datos.get("estado", "abierta"),
-                origen=self.client_address[0] if self.client_address else None,
+                origen=origen_cliente,
             )
         except ValueError as exc:
             self._enviar_json(400, {"error": str(exc)})
@@ -266,18 +399,24 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
             return
 
         self._enviar_json(200, incidencia)
+
     # ==================================================================
     # ZONA FERNANDA (F7 y F8) - rama feature/gestion-auditoria-cliente
     # ==================================================================
-
     def do_PATCH(self):
-        # F7: Cambiar el estado de una incidencia.
+        ruta, _ = self._ruta_y_query()
+        if ruta == "/umbrales":
+            self.manejar_patch_umbrales()
+            return
+        nodo_id = self._extraer_id_nodo(ruta)
+        if nodo_id is not None:
+            self.manejar_patch_nodo(nodo_id)
+            return
+
         if not self._verificar_api_key():
             return
 
-        ruta, _ = self._ruta_y_query()
         incidencia_id, error_id = self._extraer_id_incidencia(ruta)
-
         if error_id is not None:
             self._enviar_error_json(error_id)
             return
@@ -303,13 +442,11 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         self._enviar_json(200, actualizada)
 
     def do_PUT(self):
-        # F7: Reemplazar completamente una incidencia.
         if not self._verificar_api_key():
             return
 
         ruta, _ = self._ruta_y_query()
         incidencia_id, error_id = self._extraer_id_incidencia(ruta)
-
         if error_id is not None:
             self._enviar_error_json(error_id)
             return
@@ -324,7 +461,7 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
             reemplazada = almacen.reemplazar_incidencia(
                 incidencia_id,
                 datos.get("tipo"),
-                datos.get("descripcion")
+                datos.get("descripcion"),
             )
         except ValueError as exc:
             self._enviar_json(400, {"error": str(exc)})
@@ -336,21 +473,25 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
 
         self._enviar_json(200, reemplazada)
 
-
     def do_DELETE(self):
-        # F8: Eliminar una incidencia por su ID.
         if not self._verificar_api_key():
             return
 
         ruta, _ = self._ruta_y_query()
-        incidencia_id, error_id = self._extraer_id_incidencia(ruta)
+        nodo_id = self._extraer_id_nodo(ruta)
+        if nodo_id is not None:
+            if not self._obtener_almacen().eliminar_nodo(nodo_id):
+                self._enviar_json(404, {"error": "Nodo no encontrado"})
+                return
+            self._enviar_sin_contenido(204)
+            return
 
+        incidencia_id, error_id = self._extraer_id_incidencia(ruta)
         if error_id is not None:
             self._enviar_error_json(error_id)
             return
 
         eliminada = self._obtener_almacen().eliminar_incidencia(incidencia_id)
-
         if not eliminada:
             self._enviar_json(404, {"error": "Incidencia no encontrada"})
             return
@@ -358,7 +499,6 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
         self._enviar_sin_contenido(204)
 
     def manejar_get_auditoria(self):
-        # F8: Consultar registros, contadores y alertas.
         if not self._verificar_api_key():
             return
 
@@ -367,12 +507,9 @@ class ManejadorBitacora(BaseHTTPRequestHandler):
 
         if ruta == "/logs":
             self._enviar_json(200, almacen.obtener_logs())
-
         elif ruta == "/contadores":
             self._enviar_json(200, almacen.obtener_contadores())
-
         elif ruta == "/alertas":
             self._enviar_json(200, almacen.cargar_alertas())
-
         else:
             self._enviar_json(404, {"error": "Ruta no encontrada"})

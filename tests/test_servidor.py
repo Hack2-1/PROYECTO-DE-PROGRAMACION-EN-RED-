@@ -25,7 +25,7 @@ from cliente_pruebas_alertas import (  # noqa: E402
 )
 from generar_certificados import generar  # noqa: E402
 from manejador_http import ManejadorBitacora  # noqa: E402
-from notificador_telegram import NotificadorTelegram  # noqa: E402
+from notificador_telegram import BotComandos, NotificadorTelegram  # noqa: E402
 from servidor_bitacora import (  # noqa: E402
     MonitorRecursosServidor,
     ServidorBitacoraHTTPS,
@@ -434,19 +434,109 @@ class PruebasServidorTLS(unittest.TestCase):
             hilo_https.start()
 
             url_https = "https://127.0.0.1:%d" % srv_https.server_address[1]
-            srv_web = ServidorWebTienda(("127.0.0.1", 0), url_https, self.cert)
+            srv_web = ServidorWebTienda(
+                ("127.0.0.1", 0),
+                url_https,
+                self.cert,
+                ruta_llave=self.llave,
+                clave_web="secreto-equipo01",
+            )
             hilo_web = threading.Thread(target=srv_web.serve_forever, daemon=True)
             hilo_web.start()
-            base_web = "http://127.0.0.1:%d" % srv_web.server_address[1]
+            base_web = "https://127.0.0.1:%d" % srv_web.server_address[1]
+            sesion = requests.Session()
+            sesion.verify = self.cert
             try:
-                html = requests.get(base_web + "/", timeout=10)
+                html = sesion.get(base_web + "/", timeout=10)
                 self.assertEqual(html.status_code, 200)
-                self.assertIn("Apartado de Evidencias", html.text)
-                self.assertIn("FERNANDA", html.text)
-                self.assertEqual(requests.get(base_web + "/estilos.css", timeout=10).status_code, 200)
-                self.assertEqual(requests.get(base_web + "/app.js", timeout=10).status_code, 200)
+                self.assertIn("Equipos en Red", html.text)
+                self.assertIn("Bitácora y Umbrales", html.text)
+                self.assertEqual(sesion.get(base_web + "/estilos.css", timeout=10).status_code, 200)
+                self.assertEqual(sesion.get(base_web + "/app.js", timeout=10).status_code, 200)
 
-                r_post = requests.post(
+                # Sin iniciar sesion, /api/estado rechaza con 401
+                self.assertEqual(sesion.get(base_web + "/api/estado", timeout=10).status_code, 401)
+                self.assertEqual(
+                    sesion.post(base_web + "/api/login", json={"clave": "mala"}, timeout=10).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    sesion.post(base_web + "/api/login", json={"clave": "secreto-equipo01"}, timeout=10).status_code,
+                    200,
+                )
+
+                # Modificar umbrales en vivo desde la consola web autenticada sobre HTTPS/TLS
+                r_umb = sesion.patch(
+                    base_web + "/api/umbrales",
+                    json={"cpu": {"nivel_1": 58, "nivel_2": 80, "nivel_3": 97}, "intervalo_segundos": 10},
+                    timeout=10,
+                )
+                self.assertEqual(r_umb.status_code, 200)
+                self.assertEqual(r_umb.json()["cpu"]["nivel_1"], 58.0)
+
+                # Vincular laptops independientes con su MAC y usuario (Rodrigo y Fernanda)
+                r_nod = sesion.post(
+                    base_web + "/api/nodos/latido",
+                    json={
+                        "nodo_id": "laptop-rodrigo",
+                        "nombre": "Laptop Rodrigo",
+                        "rol": "monitoreo",
+                        "usuario": "Rodrigo García",
+                        "ip": "192.168.1.34",
+                        "mac": "AA-BB-CC-11-22-33",
+                        "cpu_porcentaje": 80.5,
+                        "ram_porcentaje": 66.0,
+                    },
+                    timeout=10,
+                )
+                self.assertEqual(r_nod.status_code, 200)
+                self.assertEqual(r_nod.json()["nodo"]["nivel_alerta"], "nivel_2")
+                self.assertEqual(r_nod.json()["nodo"]["mac"], "aa:bb:cc:11:22:33")
+                self.assertEqual(r_nod.json()["nodo"]["usuario"], "Rodrigo García")
+
+                # Renombrar permanentemente por MAC y verificar que persiste aunque reconecte
+                r_ren = sesion.patch(
+                    base_web + "/api/nodos/laptop-rodrigo",
+                    json={"nombre": "ThinkPad de Rodrigo", "accion": "escanear_ahora"},
+                    timeout=10,
+                )
+                self.assertEqual(r_ren.status_code, 200)
+                self.assertEqual(r_ren.json()["nombre"], "ThinkPad de Rodrigo")
+                self.assertEqual(r_ren.json()["accion_pendiente"], "escanear_ahora")
+
+                # Verificar permisos diferenciados por rol: rodrigo (monitoreo) y cajero reciben 403 en acciones restringidas
+                ses_rodrigo = requests.Session()
+                ses_rodrigo.verify = self.cert
+                self.assertEqual(
+                    ses_rodrigo.post(
+                        base_web + "/api/login",
+                        json={"usuario": "rodrigo", "clave": "rodrigo123", "nombre_dispositivo": "Celular Rodrigo"},
+                        timeout=10,
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    ses_rodrigo.patch(
+                        base_web + "/api/umbrales",
+                        json={"intervalo_segundos": 5},
+                        timeout=10,
+                    ).status_code,
+                    403,
+                )
+
+                ses_cajero = requests.Session()
+                ses_cajero.verify = self.cert
+                self.assertEqual(
+                    ses_cajero.post(
+                        base_web + "/api/login",
+                        json={"usuario": "cajero", "clave": "caja123"},
+                        timeout=10,
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(ses_cajero.get(base_web + "/api/nodos", timeout=10).status_code, 403)
+
+                r_post = sesion.post(
                     base_web + "/api/incidencias",
                     json={"tipo": "alerta", "descripcion": "Prueba desde portal"},
                     timeout=10,
@@ -454,7 +544,7 @@ class PruebasServidorTLS(unittest.TestCase):
                 self.assertEqual(r_post.status_code, 201)
                 inc_id = r_post.json()["id"]
 
-                r_patch = requests.patch(
+                r_patch = sesion.patch(
                     f"{base_web}/api/incidencias/{inc_id}",
                     json={"estado": "resuelta"},
                     timeout=10,
@@ -462,7 +552,7 @@ class PruebasServidorTLS(unittest.TestCase):
                 self.assertEqual(r_patch.status_code, 200)
                 self.assertEqual(r_patch.json()["estado"], "resuelta")
 
-                r_put = requests.put(
+                r_put = sesion.put(
                     f"{base_web}/api/incidencias/{inc_id}",
                     json={"tipo": "vulnerabilidad", "descripcion": "Reemplazada PUT"},
                     timeout=10,
@@ -470,28 +560,86 @@ class PruebasServidorTLS(unittest.TestCase):
                 self.assertEqual(r_put.status_code, 200)
                 self.assertEqual(r_put.json()["estado"], "abierta")
 
-                r_estado = requests.get(base_web + "/api/estado", timeout=10)
+                r_estado = sesion.get(base_web + "/api/estado", timeout=10)
                 self.assertEqual(r_estado.status_code, 200)
                 self.assertTrue(r_estado.json()["conectado"])
+                self.assertTrue(r_estado.json()["tls_web"])
                 self.assertEqual(len(r_estado.json()["incidencias"]), 1)
 
-                r_conc = requests.post(base_web + "/api/evidencia/concurrencia", timeout=10)
+                r_conc = sesion.post(base_web + "/api/evidencia/concurrencia", timeout=10)
                 self.assertEqual(r_conc.status_code, 200)
                 self.assertTrue(r_conc.json()["exito"])
                 self.assertEqual(r_conc.json()["codigos"], [200, 200, 200])
 
-                r_tol = requests.post(base_web + "/api/evidencia/tolerancia", timeout=10)
+                r_tol = sesion.post(base_web + "/api/evidencia/tolerancia", timeout=10)
                 self.assertEqual(r_tol.status_code, 200)
                 self.assertTrue(r_tol.json()["exito"])
                 self.assertEqual(r_tol.json()["salud_posterior"], 200)
 
-                r_del = requests.delete(f"{base_web}/api/incidencias/{inc_id}", timeout=10)
+                r_del = sesion.delete(f"{base_web}/api/incidencias/{inc_id}", timeout=10)
                 self.assertEqual(r_del.status_code, 204)
             finally:
                 srv_web.shutdown()
                 srv_web.server_close()
                 srv_https.shutdown()
                 srv_https.server_close()
+
+    def test_tres_niveles_umbrales_bot_y_mitigacion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            almacen_3n = AlmacenBitacora(
+                os.path.join(tmp, "i_3n.json"),
+                os.path.join(tmp, "a_3n.json"),
+            )
+            notificador_3n = NotificadorTelegram("", "", almacen_3n)
+            monitor_3n = MonitorRecursosServidor(almacen_3n, notificador_3n, ip_servidor="192.168.1.50")
+
+            # Nivel 1 (CPU 62%, RAM 66%): registra aviso preventivo sin disparar Telegram inmediato
+            c_n1 = monitor_3n.evaluar_una_vez(
+                {"cpu_porcentaje": 62.0, "ram_porcentaje": 66.0, "disco_porcentaje": 40.0}
+            )
+            self.assertEqual(len(c_n1), 2)
+            self.assertTrue(all(i["tipo"] == "alerta" for i in c_n1))
+            self.assertEqual(len(almacen_3n.cargar_alertas()), 0)
+
+            # Nivel 2 al 80%: registra alerta_nivel2 y dispara notificacion prioritaria a Telegram
+            c_n2 = monitor_3n.evaluar_una_vez(
+                {"cpu_porcentaje": 80.0, "ram_porcentaje": 50.0, "disco_porcentaje": 40.0}
+            )
+            self.assertEqual(len(c_n2), 1)
+            self.assertEqual(c_n2[0]["tipo"], "alerta_nivel2")
+            alertas = almacen_3n.cargar_alertas()
+            self.assertEqual(len(alertas), 1)
+            self.assertEqual(alertas[0]["motivo"], "UMBRAL_NIVEL_2_PRIORITARIO")
+
+            # Nivel 3 >= 98%: emergencia critica inmediata con diagnostico de procesos
+            c_n3 = monitor_3n.evaluar_una_vez(
+                {"cpu_porcentaje": 98.5, "ram_porcentaje": 50.0, "disco_porcentaje": 40.0}
+            )
+            self.assertEqual(len(c_n3), 1)
+            self.assertEqual(c_n3[0]["tipo"], "incidente")
+            self.assertIn("EMERGENCIA CRITICA", c_n3[0]["descripcion"])
+
+            # Modificacion en caliente desde comandos del Bot de Telegram (/umbral, /intervalo, /nodos, /mitigar)
+            bot = BotComandos(
+                "TOKEN",
+                ["100"],
+                almacen_3n,
+                info_servidor={"puerto": 8443, "ip_lan": "192.168.1.50"},
+            )
+            resp_umb = bot.procesar_comando("/umbral ram 60 78 96")
+            self.assertIn("78%", resp_umb)
+            self.assertEqual(almacen_3n.obtener_umbrales()["ram"]["nivel_2"], 78.0)
+
+            resp_int = bot.procesar_comando("/intervalo 8")
+            self.assertIn("8 segundos", resp_int)
+            self.assertEqual(almacen_3n.obtener_umbrales()["intervalo_segundos"], 8)
+
+            resp_nod = bot.procesar_comando("/nodos")
+            self.assertIn("192.168.1.50", resp_nod)
+
+            resp_mit = bot.procesar_comando(f"/mitigar {c_n3[0]['id']}")
+            self.assertIn("en_proceso", resp_mit)
+            self.assertEqual(almacen_3n.obtener_incidencia(c_n3[0]["id"])["estado"], "en_proceso")
 
 
 if __name__ == "__main__":
